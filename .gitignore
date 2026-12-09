@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 构建产物
+build/
+dist/
+*.rar
+
+# 运行时数据 / 下载内容
+download/
+musicdl_downloads/
+musicdl_outputs/
+musicdownload/
+test_json_clean*/
+上传_v1.1.0/
+temp_music.mp3
+download_metadata.db
+download_metadata.db.bak_*
+
+# 其他独立子项目与个人资料
+XMusicDownloader/
+.workbuddy/
+.vscode/
+视频说明.mp4
+*.bak_*

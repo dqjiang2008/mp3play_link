@@ -6,8 +6,9 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[
-        ('config.json', '.'),
-        ('search_history.json', '.'),
+        # 用户配置/历史含个人数据，不打包；程序运行时从 exe 同目录读取
+        # （上传目录已附带干净的 config.json / search_history.json / download_metadata.db）
+        ('music_player.ico', '.'),
     ],
     hiddenimports=[
         'pygame',
@@ -59,5 +60,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='StockWidget-main\\StockWidget.ico',
+    icon='music_player.ico',
 )

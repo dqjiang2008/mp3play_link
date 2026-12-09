@@ -7,6 +7,19 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import json
 import time as time_module
+import sqlite3
+import locale
+import queue
+
+APP_VERSION = "1.1.0"
+
+# musicdl 可用标志
+try:
+    from musicdl.musicdl import MusicClient as MusicDlClient
+    MUSICDL_AVAILABLE = True
+except ImportError:
+    MUSICDL_AVAILABLE = False
+
 
 def get_app_dir():
     """获取应用程序所在目录（兼容PyInstaller打包后的exe）"""
@@ -14,13 +27,14 @@ def get_app_dir():
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
 
+
 APP_DIR = get_app_dir()
+
 
 def install_if_missing(package_name, import_name=None):
     """自动安装缺失的包"""
     if import_name is None:
         import_name = package_name
-    
     try:
         __import__(import_name)
         return True
@@ -42,6 +56,285 @@ import keyboard
 HISTORY_FILE = os.path.join(APP_DIR, "search_history.json")
 # 配置文件路径
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+# SQLite 元数据库（替代原来每首歌一个 JSON 文件）
+DB_FILE = os.path.join(APP_DIR, "download_metadata.db")
+DOWNLOAD_ROOT = os.path.join(APP_DIR, "download")
+
+try:
+    locale.setlocale(locale.LC_COLLATE, "zh_CN.UTF-8")
+except locale.Error:
+    pass  # 系统不支持中文排序时退回按 Unicode 排序
+
+# 字母开头的歌名按拼音首字母参与排序（Happy -> h，k歌之王 -> k）
+_SORT_INITIALS = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    "啊波吃的地鹅发哥喝衣鸡科勒摸呢哦坡七日思特乌威屋西一字"
+))
+
+
+def _song_sort_key(text):
+    """歌名拼音排序键，兼容字母开头和中文混合的歌名。"""
+    normalized = "".join(
+        _SORT_INITIALS.get(ch.lower(), ch) if ch.isascii() and ch.isalpha() else ch
+        for ch in (text or "")
+    )
+    try:
+        return locale.strxfrm(normalized)
+    except Exception:
+        return normalized
+
+
+# 本地歌曲排序方式（key, 菜单标签, 按钮短标签, 切换字段时的默认是否为降序）
+LOCAL_SORT_OPTIONS = (
+    ("name",     "按歌名",       "歌名",     False),
+    ("artist",   "按歌手",       "歌手",     False),
+    ("duration", "按时长",       "时长",     True),
+    ("mtime",    "按文件时间",   "文件时间", True),
+    ("size",     "按文件大小",   "大小",     True),
+    ("ext",      "按音频格式",   "格式",     False),
+    ("lyric",    "按有无歌词",   "歌词",     True),
+    ("source",   "按数据来源",   "来源",     False),
+    ("added",    "按入库时间",   "入库时间", True),
+)
+LOCAL_SORT_SHORT_LABELS = {k: s for k, _m, s, _r in LOCAL_SORT_OPTIONS}
+LOCAL_SORT_DEFAULTS = {k: r for k, _m, _s, r in LOCAL_SORT_OPTIONS}
+
+
+def _preview_from_meta(raw, fee=None):
+    """根据音乐源元数据预判是否为试听片段（VIP / 无版权通常只能试听 30 秒）。
+
+    - 网易云：fee 字段，1=VIP、2=数字专辑、8=无版权
+    - 百度 / QQ：会员或付费标记
+    """
+    if fee is not None:
+        try:
+            return int(fee) in (1, 2, 8)
+        except (TypeError, ValueError):
+            return False
+    for key in ("vip", "is_vip", "pay_type", "charge"):
+        if raw.get(key) in (1, "1", True):
+            return True
+    pay = raw.get("pay")
+    if isinstance(pay, dict):
+        return bool(pay.get("pay_play") or pay.get("pay_download"))
+    return pay in (1, "1", True)
+
+
+def _db_connect():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _db_init():
+    """初始化数据库，兼容旧版缺少字段的表。"""
+    conn = _db_connect()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                song_name TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                duration REAL,
+                file_path TEXT,
+                local_mp3 TEXT,
+                local_wav TEXT,
+                lrc_path TEXT,
+                dir_name TEXT,
+                song_id TEXT,
+                source TEXT,
+                downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(downloads)")}
+        for column, decl in (("song_id", "TEXT"), ("source", "TEXT")):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE downloads ADD COLUMN {column} {decl}")
+        try:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_downloads_dir_name ON downloads(dir_name)")
+        except sqlite3.Error:
+            pass  # 旧数据若存在重复目录名则忽略
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _db_upsert_song(song_name, artist, dir_name, duration=0,
+                    local_mp3=None, local_wav=None, lrc_path=None,
+                    song_id=None, source=None):
+    """写入或更新本地歌曲元数据，以目录名作为唯一标识。"""
+    _db_init()
+    conn = _db_connect()
+    try:
+        conn.execute("DELETE FROM downloads WHERE dir_name = ?", (dir_name,))
+        conn.execute(
+            """INSERT INTO downloads
+               (song_name, artist, duration, file_path, local_mp3, local_wav, lrc_path, dir_name, song_id, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (song_name or "", artist or "未知", duration or 0,
+             os.path.join(dir_name, local_mp3 or local_wav or ""),
+             local_mp3, local_wav, lrc_path, dir_name, song_id, source)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _db_upsert_downloaded_song(song, dir_name, file_ext, duration=None, source="local"):
+    """下载统一规则：目录名固定为“歌名 - 歌手”，元数据直接取搜索结果，不再猜测。"""
+    file_ext = file_ext.lower()
+    audio_name = f"{dir_name}{file_ext}"
+    _db_upsert_song(
+        song.get("name") or dir_name,
+        song.get("artist") or "未知",
+        dir_name,
+        duration=duration if duration is not None else (song.get("duration") or 0),
+        local_mp3=audio_name if file_ext == ".mp3" else None,
+        local_wav=audio_name if file_ext == ".wav" else None,
+        lrc_path=f"{dir_name}.lrc",
+        song_id=song.get("id"),
+        source=source
+    )
+
+
+def _db_get_songs():
+    _db_init()
+    conn = _db_connect()
+    try:
+        return [dict(row) for row in conn.execute("SELECT * FROM downloads")]
+    finally:
+        conn.close()
+
+
+def _db_update_lrc(dir_name, lrc_path):
+    _db_init()
+    conn = _db_connect()
+    try:
+        conn.execute("UPDATE downloads SET lrc_path = ? WHERE dir_name = ?", (lrc_path, dir_name))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _db_delete_song(dir_name):
+    _db_init()
+    conn = _db_connect()
+    try:
+        conn.execute("DELETE FROM downloads WHERE dir_name = ?", (dir_name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _build_artist_hints(dir_names):
+    """目录名中反复出现的名字大概率是歌手名，用来区分“歌手-歌名”和“歌名-歌手”。"""
+    counts = {}
+    for name in dir_names:
+        for sep in (" - ", "-", "—"):
+            if sep in name:
+                left, right = name.rsplit(sep, 1)
+                for part in (left.strip(), right.strip()):
+                    if part:
+                        counts[part] = counts.get(part, 0) + 1
+                break
+    return {part: count for part, count in counts.items() if count >= 2}
+
+
+def _make_song_dir_name(name, artist):
+    """统一下载目录命名规则：歌名 - 歌手，并替换非法文件名字符。"""
+    safe_name = f"{name or '未知'} - {artist or '未知'}"
+    for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:
+        safe_name = safe_name.replace(char, '_')
+    safe_name = safe_name.strip()
+    return safe_name or "unknown"
+
+
+def _guess_name_artist(dir_name, artist_hints=None):
+    """从旧目录名推断歌名和歌手，优先采用反复出现的歌手名。"""
+    parts = None
+    used_sep = None
+    for sep in (" - ", "-", "—"):
+        if sep in dir_name:
+            left, right = dir_name.rsplit(sep, 1)
+            if left.strip() and right.strip():
+                parts = (left.strip(), right.strip())
+                used_sep = sep
+                break
+    if not parts:
+        return dir_name, "未知"
+    left, right = parts
+    # 无空格的“歌手-歌名”是老目录下的常见写法
+    if used_sep in ("-", "—"):
+        return right, left
+    hints = artist_hints or {}
+    left_count = hints.get(left, 0)
+    right_count = hints.get(right, 0)
+    if left_count > right_count:
+        return right, left          # 歌手 - 歌名
+    if right_count > left_count:
+        return left, right          # 歌名 - 歌手
+    return left, right              # 默认与程序下载命名一致：歌名 - 歌手
+
+
+def _audio_duration(path):
+    try:
+        from mutagen import File as MutagenFile
+        audio = MutagenFile(path)
+        return int(audio.info.length) if audio and audio.info else 0
+    except Exception:
+        return 0
+
+
+def _db_sync_from_disk():
+    """把 download 目录中尚未入库的旧歌曲补录到 SQLite，不改动任何音频文件。"""
+    _db_init()
+    if not os.path.isdir(DOWNLOAD_ROOT):
+        return 0
+    conn = _db_connect()
+    added = 0
+    try:
+        dir_names = [d for d in os.listdir(DOWNLOAD_ROOT)
+                     if os.path.isdir(os.path.join(DOWNLOAD_ROOT, d))]
+        hints = _build_artist_hints(dir_names)
+
+        # 修正旧版自动补录的歌名/歌手，不触碰用户主动导入或下载的歌曲
+        for row in conn.execute("SELECT dir_name FROM downloads WHERE source = 'legacy'").fetchall():
+            name, artist = _guess_name_artist(row[0], hints)
+            conn.execute("UPDATE downloads SET song_name = ?, artist = ? WHERE dir_name = ?",
+                         (name, artist, row[0]))
+
+        known = {row[0] for row in conn.execute("SELECT dir_name FROM downloads")}
+        for dir_name in dir_names:
+            dir_path = os.path.join(DOWNLOAD_ROOT, dir_name)
+            if not os.path.isdir(dir_path) or dir_name in known:
+                continue
+            mp3_file = wav_file = lrc_file = None
+            for f in os.listdir(dir_path):
+                low = f.lower()
+                if low.endswith('.mp3') and mp3_file is None:
+                    mp3_file = f
+                elif low.endswith('.wav') and wav_file is None:
+                    wav_file = f
+                elif low.endswith('.lrc') and lrc_file is None:
+                    lrc_file = f
+            audio_file = mp3_file or wav_file
+            if not audio_file:
+                continue
+            name, artist = _guess_name_artist(dir_name, hints)
+            conn.execute(
+                """INSERT INTO downloads
+                   (song_name, artist, duration, file_path, local_mp3, local_wav, lrc_path, dir_name, song_id, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                (name, artist, _audio_duration(os.path.join(dir_path, audio_file)),
+                 os.path.join(dir_name, audio_file), mp3_file, wav_file,
+                 lrc_file, dir_name, "legacy")
+            )
+            added += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return added
+
 
 class MusicPlayer:
     def __init__(self, root):
@@ -60,7 +353,11 @@ class MusicPlayer:
         self.play_start_time = 0  # 播放开始时间
         self.progress_update_id = None  # 进度更新定时器ID
         self.search_history = []  # 搜索历史
-        self.search_results = {}  # 缓存搜索结果 {keyword: songs}
+        self.search_results = {}  # 缓存搜索结果 {(keyword, page): songs}
+        # 全局热键回调不在 Tk 主线程，用队列切回主线程执行
+        self._hotkey_queue = queue.Queue()
+        self.current_search_keyword = ""
+        self.current_search_page = 0
         self.current_theme = "dark"  # 当前主题
         self.current_lyrics = []
         self.current_lyric_index = -1
@@ -82,10 +379,13 @@ class MusicPlayer:
         self._apply_theme(self.current_theme)
         
         self._setup_ui()
-        
+
+        self.root.after(50, self._process_hotkey_queue)
+
         # UI创建完成后，再次应用主题确保所有控件颜色正确
         self._apply_theme(self.current_theme)
-        
+        self._update_lyric_display([])
+
         # 加载完成后更新历史显示
         self._update_history_display()
         
@@ -142,6 +442,46 @@ class MusicPlayer:
         except Exception as e:
             print(f"保存配置失败: {e}")
             
+    @staticmethod
+    def _preview_status_text(base, songs):
+        """在状态文本后追加试听数量提示，便于快速判断。"""
+        preview_count = sum(1 for s in songs if s.get("is_preview"))
+        if preview_count:
+            return f"{base}（{preview_count} 首试听）"
+        return base
+
+    @staticmethod
+    def _ensure_preview_mark(song):
+        """确保试听歌曲的显示文本带有 [试听] 标记。"""
+        if song.get("is_preview") and "[试听]" not in song.get("display", ""):
+            song["display"] = song.get("display", "") + " [试听]"
+
+    def _configure_song_tree_tags(self):
+        """统一配置歌曲列表标签颜色，兼容 light / dark / qqmusic 三种主题。"""
+        if not hasattr(self, "song_tree"):
+            return
+        theme = getattr(self, "current_theme", "light")
+        if theme == "dark":
+            colors = {
+                "free": ("#2e4a2e", "#81c784"),
+                "preview": ("#4a3a10", "#ffca28"),
+                "local": ("#1a3a5c", "#64b5f6"),
+            }
+        elif theme == "qqmusic":
+            colors = {
+                "free": ("#102a1f", "#5be0a0"),
+                "preview": ("#3a2f10", "#ffd54f"),
+                "local": ("#0d2b3a", "#00bfff"),
+            }
+        else:
+            colors = {
+                "free": ("#e8f5e9", "#2e7d32"),
+                "preview": ("#fff8e1", "#e65100"),
+                "local": ("#e3f2fd", "#1565c0"),
+            }
+        for tag, (bg, fg) in colors.items():
+            self.song_tree.tag_configure(tag, background=bg, foreground=fg)
+
     def _apply_theme(self, theme):
         """应用主题"""
         self.current_theme = theme
@@ -166,8 +506,29 @@ class MusicPlayer:
                 self.progress_canvas.configure(bg="#3d3d3d", highlightbackground="#555555")
             if hasattr(self, 'lyric_tree'):
                 self.lyric_tree.configure(style="Lyric.Treeview")
-                self.lyric_tree.tag_configure("normal", foreground="#ffffff", anchor="center")
-                self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color, anchor="center")
+                self.lyric_tree.tag_configure("normal", foreground="#ffffff")
+                self.lyric_tree.tag_configure("empty", foreground="#777777")
+                self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color)
+        elif theme == "qqmusic":
+            # 千千静听经典主题（TT2009/TT2010 风格）：极深色背景 + 蓝绿色高光
+            style.configure("TFrame", background="#0a0a0a")
+            style.configure("TLabel", background="#0a0a0a", foreground="#ffffff")
+            style.configure("TButton", background="#222222", foreground="#00bfff", font=("Microsoft YaHei", 10))
+            style.configure("TLabelframe", background="#0a0a0a", foreground="#00bfff")
+            style.configure("TLabelframe.Label", background="#0a0a0a", foreground="#00bfff")
+            style.configure("Treeview", background="#141414", foreground="#ffffff", fieldbackground="#141414")
+            style.configure("Treeview.Heading", background="#1e1e1e", foreground="#00bfff")
+            style.configure("TEntry", fieldbackground="#1e1e1e", foreground="#ffffff")
+            style.configure("TProgressbar", background="#00bfff", troughcolor="#222222")
+            style.configure("Lyric.Treeview", background="#141414", foreground="#ffffff", fieldbackground="#141414")
+            self.root.configure(bg="#0a0a0a")
+            if hasattr(self, 'progress_canvas'):
+                self.progress_canvas.configure(bg="#222222", highlightbackground="#333333")
+            if hasattr(self, 'lyric_tree'):
+                self.lyric_tree.configure(style="Lyric.Treeview")
+                self.lyric_tree.tag_configure("normal", foreground="#b0b0b0")
+                self.lyric_tree.tag_configure("empty", foreground="#666666")
+                self.lyric_tree.tag_configure("playing", foreground="#00ff00")
         else:
             style.configure("TFrame", background="#f0f0f0")
             style.configure("TLabel", background="#f0f0f0", foreground="#000000")
@@ -184,9 +545,13 @@ class MusicPlayer:
                 self.progress_canvas.configure(bg="#e0e0e0", highlightbackground="#cccccc")
             if hasattr(self, 'lyric_tree'):
                 self.lyric_tree.configure(style="Lyric.Treeview")
-                self.lyric_tree.tag_configure("normal", foreground="#333333", anchor="center")
-                self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color, anchor="center")
+                self.lyric_tree.tag_configure("normal", foreground="#333333")
+                self.lyric_tree.tag_configure("empty", foreground="#9e9e9e")
+                self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color)
         
+        # 歌曲列表标签跟随主题（试听/免费/本地）
+        self._configure_song_tree_tags()
+
         # 刷新进度条显示（如果已创建）
         if hasattr(self, 'progress_canvas'):
             self._update_progress_bar()
@@ -195,6 +560,8 @@ class MusicPlayer:
         if hasattr(self, 'status_var') and hasattr(self, '_status_bar_widget'):
             if theme == "dark":
                 self._status_bar_widget.configure(bg="#2d2d2d", fg="#ffffff")
+            elif theme == "qqmusic":
+                self._status_bar_widget.configure(bg="#0a0a0a", fg="#00bfff")
             else:
                 self._status_bar_widget.configure(bg="#4CAF50", fg="white")
         
@@ -227,7 +594,18 @@ class MusicPlayer:
             pygame.mixer.quit()
         self.root.destroy()
         
+    def _set_window_icon(self):
+        """设置窗口标题栏和任务栏图标。"""
+        icon_path = os.path.join(APP_DIR, "music_player.ico")
+        if not os.path.exists(icon_path):
+            return
+        try:
+            self.root.iconbitmap(icon_path)
+        except Exception as e:
+            print(f"设置窗口图标失败: {e}")
+
     def _setup_ui(self):
+        self._set_window_icon()
         # 顶部工具栏：搜索框 + 主题切换按钮（同一行）
         top_frame = ttk.Frame(self.root, padding=(10, 5, 10, 0))
         top_frame.pack(fill=tk.X)
@@ -253,7 +631,13 @@ class MusicPlayer:
         self.about_btn.pack(side=tk.LEFT, padx=5)
         
         # 主题切换按钮
-        self.theme_var = tk.StringVar(value="🌙" if self.current_theme == "dark" else "☀️")
+        if self.current_theme == "dark":
+            _theme_icon = "🌙"
+        elif self.current_theme == "qqmusic":
+            _theme_icon = "🎵"
+        else:
+            _theme_icon = "☀️"
+        self.theme_var = tk.StringVar(value=_theme_icon)
         self.theme_btn = ttk.Button(top_frame, textvariable=self.theme_var, command=self._toggle_theme, width=3)
         self.theme_btn.pack(side=tk.RIGHT)
         
@@ -271,10 +655,28 @@ class MusicPlayer:
                                                foreground="gray", font=("Microsoft YaHei", 11))
         self.current_keyword_label.pack(anchor=tk.W)
         
+        # 本地歌曲排序状态与下拉菜单（放在标题行，不挤占底部控制栏）
+        self.local_sort_key = "name"
+        self.local_sort_reverse = False
+        self.local_sort_var = tk.StringVar(value=self.local_sort_key)
+        self.local_sort_reverse_var = tk.BooleanVar(value=self.local_sort_reverse)
+        self.sort_menu = tk.Menu(self.root, tearoff=0)
+        for key, menu_label, _short, _default in LOCAL_SORT_OPTIONS:
+            self.sort_menu.add_radiobutton(label=menu_label, variable=self.local_sort_var, value=key,
+                                           command=lambda k=key: self._sort_local_songs(k))
+        self.sort_menu.add_separator()
+        self.sort_menu.add_checkbutton(label="降序（取消为升序）", variable=self.local_sort_reverse_var,
+                                       command=self._toggle_local_sort_order)
+
+        title_frame = ttk.Frame(self._left_frame)
+        title_frame.pack(fill=tk.X)
         self.result_title_var = tk.StringVar(value="最新流行歌曲")
-        self.result_title_label = ttk.Label(self._left_frame, textvariable=self.result_title_var, 
+        self.result_title_label = ttk.Label(title_frame, textvariable=self.result_title_var, 
                                             font=("Microsoft YaHei", 12, "bold"))
-        self.result_title_label.pack(anchor=tk.W)
+        self.result_title_label.pack(side=tk.LEFT, anchor=tk.W)
+        self.sort_btn = ttk.Button(title_frame, text="排序", command=self._show_sort_menu, width=15)
+        self.sort_btn.pack(side=tk.RIGHT, padx=(5, 0))
+        self._update_sort_control()
         
         # 页码变量
         self.current_page = 0
@@ -365,9 +767,14 @@ class MusicPlayer:
         style.configure("Treeview", rowheight=40, font=("Microsoft YaHei", 11))
         style.configure("Treeview.Heading", font=("Microsoft YaHei", 10))
         
-        # 绑定单击和双击事件
+        # 绑定单击、双击与右键菜单
         self.song_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.song_tree.bind("<Double-Button-1>", self._on_tree_double_click)
+        self.song_context_menu = tk.Menu(self.root, tearoff=0)
+        self.song_context_menu.add_command(label="▶ 播放选中歌曲", command=self._play_selected_song)
+        self.song_context_menu.add_command(label="🎵 下载完整版 (musicdl)", command=self._download_full_selected)
+        self.song_context_menu.add_command(label="💾 下载MP3（当前播放）", command=self._download_current_song)
+        self.song_tree.bind("<Button-3>", self._on_song_right_click)
         
         # 底部控制区域
         bottom_frame = ttk.Frame(self.root, padding=(10, 5, 10, 5))
@@ -385,10 +792,14 @@ class MusicPlayer:
         
         self.download_btn = ttk.Button(control_frame, text="💾 下载MP3", command=self._download_current_song, state=tk.DISABLED)
         self.download_btn.pack(side=tk.LEFT, padx=5)
+
+        # 用 musicdl 从其他音源补全试听歌曲的完整音频
+        self.full_download_btn = ttk.Button(control_frame, text="🎵 完整版", command=self._download_full_selected)
+        self.full_download_btn.pack(side=tk.LEFT, padx=5)
         
         self.local_btn = ttk.Button(control_frame, text="📁 本地歌曲", command=self._load_local_songs)
         self.local_btn.pack(side=tk.LEFT, padx=5)
-        
+
         self.import_btn = ttk.Button(control_frame, text="➕ 导入本地", command=self._import_local_songs)
         self.import_btn.pack(side=tk.LEFT, padx=5)
         
@@ -424,6 +835,7 @@ class MusicPlayer:
         # 浮动歌词窗口（初始隐藏）
         self.floating_lyric_window = None
         self.floating_lyric_label = None
+        self._floating_update_id = None
         self.floating_dragging = False
         self.floating_drag_start_x = 0
         self.floating_drag_start_y = 0
@@ -435,17 +847,38 @@ class MusicPlayer:
         self._setup_global_hotkeys()
     
     def _setup_global_hotkeys(self):
-        """设置全局热键"""
+        """设置全局热键（回调先入队，再由 Tk 主线程执行）"""
         try:
-            # 使用Ctrl+数字键，避免与Windows冲突
-            keyboard.add_hotkey("ctrl+f7", self._on_f7)
-            keyboard.add_hotkey("ctrl+f8", self._on_f8)
-            keyboard.add_hotkey("ctrl+f10", self._on_f10)
-            keyboard.add_hotkey("ctrl+f11", self._on_f11)
-            keyboard.add_hotkey("ctrl+f12", self._on_f12)
+            # keyboard 库的回调运行在独立线程，直接操作 Tk 控件会间歇失效
+            for combo, handler in (
+                ("ctrl+f7", self._on_f7),
+                ("ctrl+f8", self._on_f8),
+                ("ctrl+f10", self._on_f10),
+                ("ctrl+f11", self._on_f11),
+                ("ctrl+f12", self._on_f12),
+            ):
+                keyboard.add_hotkey(combo, lambda h=handler: self._hotkey_queue.put(h))
             print("全局热键已注册: Ctrl+F7(上一首)/F8(下一首)/F10(停止隐藏)/F11(显示)/F12(浮动歌词)")
         except Exception as e:
             print(f"注册全局热键失败: {e}")
+
+    def _process_hotkey_queue(self):
+        """在 Tk 主线程里处理全局热键请求。"""
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            while True:
+                handler = self._hotkey_queue.get_nowait()
+                try:
+                    handler()
+                except Exception as e:
+                    print(f"执行热键动作失败: {e}")
+        except queue.Empty:
+            pass
+        self.root.after(50, self._process_hotkey_queue)
         
     def _center_window(self, window, width, height):
         """将窗口居中显示在主界面正中间"""
@@ -628,6 +1061,13 @@ class MusicPlayer:
                 self.current_page += 1
                 self._show_local_page(self.current_page)
             return
+
+        # 关键词搜索结果：沿用原关键词翻页，不退回热门歌曲
+        if "搜索结果" in title and getattr(self, "current_search_keyword", ""):
+            self.current_page += 1
+            self._update_page_display()
+            self._search(self.current_search_keyword, self.current_page)
+            return
         
         self.current_page += 1
         self._update_page_display()
@@ -647,6 +1087,13 @@ class MusicPlayer:
             if self.current_page > 0:
                 self.current_page -= 1
                 self._show_local_page(self.current_page)
+            return
+
+        if "搜索结果" in title and getattr(self, "current_search_keyword", ""):
+            if self.current_page > 0:
+                self.current_page -= 1
+                self._update_page_display()
+                self._search(self.current_search_keyword, self.current_page)
             return
         
         if self.current_page > 0:
@@ -998,20 +1445,28 @@ class MusicPlayer:
         
         self.current_lyrics = []
         self.current_lyric_index = -1
-        
+
         if isinstance(lyrics, str):
-            self.lyric_tree.insert("", tk.END, text=lyrics, tags=("normal",))
+            if lyrics:
+                self.lyric_tree.insert("", tk.END, text=lyrics, tags=("normal",))
         elif isinstance(lyrics, list):
             self.current_lyrics = lyrics
             for time_sec, text in lyrics:
                 self.lyric_tree.insert("", tk.END, text=text, tags=("normal",))
-        
+
+        # 空歌词时给出提示，避免右侧大片空白
+        if not self.lyric_tree.get_children():
+            self.lyric_tree.insert("", tk.END, text="播放歌曲后，歌词会显示在这里", tags=("empty",))
+
         if self.current_theme == "dark":
-            self.lyric_tree.tag_configure("normal", foreground="#ffffff", anchor="center", font=("Microsoft YaHei", 11))
-            self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color, anchor="center", font=("Microsoft YaHei", 15, "bold"))
+            normal_fg, empty_fg = "#ffffff", "#777777"
+        elif self.current_theme == "qqmusic":
+            normal_fg, empty_fg = "#b0b0b0", "#666666"
         else:
-            self.lyric_tree.tag_configure("normal", foreground="#333333", anchor="center", font=("Microsoft YaHei", 11))
-            self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color, anchor="center", font=("Microsoft YaHei", 15, "bold"))
+            normal_fg, empty_fg = "#333333", "#9e9e9e"
+        self.lyric_tree.tag_configure("normal", foreground=normal_fg, font=("Microsoft YaHei", 11))
+        self.lyric_tree.tag_configure("empty", foreground=empty_fg, font=("Microsoft YaHei", 10, "italic"))
+        self.lyric_tree.tag_configure("playing", foreground=self._current_playing_color, font=("Microsoft YaHei", 15, "bold"))
         
         self.lyric_tree.yview_moveto(0)
         
@@ -1071,7 +1526,8 @@ class MusicPlayer:
         # 在主线程更新UI
         self.root.after(0, lambda: self._display_search_results(song_list, title))
         self.root.after(0, self._update_page_display)
-        self.root.after(0, lambda: self.status_var.set(f"搜索到 {len(song_list)} 首歌曲"))
+        self.root.after(0, lambda: self.status_var.set(
+            self._preview_status_text(f"搜索到 {len(song_list)} 首歌曲", song_list)))
     
     def _search_163_music(self, keywords, page):
         """网易云音乐搜索"""
@@ -1118,14 +1574,19 @@ class MusicPlayer:
                         secs = duration_sec % 60
                         duration_text = f" ({mins}:{secs:02d})"
                         
+                        # 根据 fee 预判试听（VIP / 无版权只能试听片段）
+                        is_preview = _preview_from_meta(song, fee=song.get("fee", 0))
+                        
                         display_text = f"{song_name} - {artist_name}{duration_text}"
+                        if is_preview:
+                            display_text += " [试听]"
                         
                         all_songs.append({
                             "name": song_name,
                             "artist": artist_name,
                             "id": song_id,
                             "display": display_text,
-                            "is_preview": False,
+                            "is_preview": is_preview,
                             "duration": duration_sec,
                             "source": "netease"
                         })
@@ -1182,14 +1643,19 @@ class MusicPlayer:
                             secs = duration % 60
                             duration_text = f" ({mins}:{secs:02d})"
                             
+                            # 预判试听（会员/付费歌曲通常只能试听片段）
+                            is_preview = _preview_from_meta(song)
+                            
                             display_text = f"{song_name} - {artist_name}{duration_text}"
+                            if is_preview:
+                                display_text += " [试听]"
                             
                             all_songs.append({
                                 "name": song_name,
                                 "artist": artist_name,
                                 "id": song_id,
                                 "display": display_text,
-                                "is_preview": False,
+                                "is_preview": is_preview,
                                 "duration": duration,
                                 "source": "baidu",
                                 "album": album_name
@@ -1253,14 +1719,19 @@ class MusicPlayer:
                             secs = duration % 60
                             duration_text = f" ({mins}:{secs:02d})"
                             
+                            # 预判试听（会员/付费歌曲通常只能试听片段）
+                            is_preview = _preview_from_meta(song)
+                            
                             display_text = f"{song_name} - {artist_name}{duration_text}"
+                            if is_preview:
+                                display_text += " [试听]"
                             
                             all_songs.append({
                                 "name": song_name,
                                 "artist": artist_name,
                                 "id": song_id,
                                 "display": display_text,
-                                "is_preview": False,
+                                "is_preview": is_preview,
                                 "duration": duration,
                                 "source": "qq"
                             })
@@ -1412,22 +1883,19 @@ class MusicPlayer:
         
         # 添加歌曲到Treeview
         for song in song_list:
+            self._ensure_preview_mark(song)
             tag = "preview" if song.get("is_preview") else "free"
             self.song_tree.insert("", tk.END, text=song["display"], tags=(tag,))
         
         # 配置标签颜色（根据主题）
-        if self.current_theme == "dark":
-            self.song_tree.tag_configure("free", background="#2e4a2e", foreground="#81c784")
-            self.song_tree.tag_configure("preview", background="#3d3d3d", foreground="#9e9e9e")
-        else:
-            self.song_tree.tag_configure("free", background="#e8f5e9", foreground="#2e7d32")
-            self.song_tree.tag_configure("preview", background="#f5f5f5", foreground="#9e9e9e")
+        self._configure_song_tree_tags()
         
     def _display_search_results(self, song_list, title="搜索结果"):
         """显示搜索结果列表"""
         self.songs = song_list
         self.auto_play_index = 0
         self.delete_btn.config(state=tk.DISABLED)
+        self.result_title_var.set(title)
         
         # 清空Treeview
         for item in self.song_tree.get_children():
@@ -1435,18 +1903,14 @@ class MusicPlayer:
         
         # 添加歌曲到Treeview
         for song in song_list:
+            self._ensure_preview_mark(song)
             tag = "preview" if song.get("is_preview") else "free"
             self.song_tree.insert("", tk.END, text=song["display"], tags=(tag,))
         
         # 配置标签颜色（根据主题）
-        if self.current_theme == "dark":
-            self.song_tree.tag_configure("free", background="#2e4a2e", foreground="#81c784")
-            self.song_tree.tag_configure("preview", background="#3d3d3d", foreground="#9e9e9e")
-        else:
-            self.song_tree.tag_configure("free", background="#e8f5e9", foreground="#2e7d32")
-            self.song_tree.tag_configure("preview", background="#f5f5f5", foreground="#9e9e9e")
+        self._configure_song_tree_tags()
         
-        self.status_var.set(f"已加载 {len(song_list)} 首歌曲")
+        self.status_var.set(self._preview_status_text(f"已加载 {len(song_list)} 首歌曲", song_list))
     
     def _update_song_display(self):
         """更新当前歌曲列表的显示（标记试听歌曲）"""
@@ -1456,22 +1920,28 @@ class MusicPlayer:
         
         # 添加歌曲到Treeview
         for song in self.songs:
+            self._ensure_preview_mark(song)
             tag = "preview" if song.get("is_preview") else "free"
             self.song_tree.insert("", tk.END, text=song["display"], tags=(tag,))
         
         # 配置标签颜色（根据主题）
-        if self.current_theme == "dark":
-            self.song_tree.tag_configure("free", background="#2e4a2e", foreground="#81c784")
-            self.song_tree.tag_configure("preview", background="#3d3d3d", foreground="#9e9e9e")
-        else:
-            self.song_tree.tag_configure("free", background="#e8f5e9", foreground="#2e7d32")
-            self.song_tree.tag_configure("preview", background="#f5f5f5", foreground="#9e9e9e")
+        self._configure_song_tree_tags()
             
     def _toggle_theme(self):
-        """切换主题"""
-        new_theme = "dark" if self.current_theme == "light" else "light"
+        """切换主题：光明 -> 黑暗 -> 千千静听 -> 光明"""
+        if self.current_theme == "light":
+            new_theme = "dark"
+        elif self.current_theme == "dark":
+            new_theme = "qqmusic"
+        else:
+            new_theme = "light"
         self._apply_theme(new_theme)
-        self.theme_var.set("🌙" if new_theme == "dark" else "☀️")
+        if new_theme == "dark":
+            self.theme_var.set("🌙")
+        elif new_theme == "qqmusic":
+            self.theme_var.set("🎵")
+        else:
+            self.theme_var.set("☀️")
         self._save_config()
             
     def _update_history_display(self):
@@ -1588,24 +2058,31 @@ class MusicPlayer:
         self.music_duration = 0
         self._update_progress_bar()
         
-    def _search(self):
-        keyword = self.search_var.get().strip()
+    def _search(self, keyword=None, page=0):
+        """搜索网络歌曲；page>0 时用于翻页。"""
+        if keyword is None:
+            keyword = self.search_var.get().strip()
+        else:
+            keyword = str(keyword).strip()
         if not keyword:
             messagebox.showwarning("提示", "请输入搜索关键词")
             return
-        
-        # 检查缓存
-        if keyword in self.search_results:
-            self._display_results(keyword, self.search_results[keyword])
+
+        # 检查缓存（按关键词+页码）
+        cache_key = (keyword, page)
+        if cache_key in self.search_results:
+            self._display_results(keyword, self.search_results[cache_key], page)
             return
-        
-        self.status_var.set(f"正在搜索: {keyword}...")
+
+        self.current_page = page
+        hint = f"正在搜索: {keyword}..." if page == 0 else f"正在搜索: {keyword} 第 {page + 1} 页..."
+        self.status_var.set(hint)
         self.search_btn.config(state=tk.DISABLED)
-        
+
         # 在后台线程中搜索
-        threading.Thread(target=self._do_search, args=(keyword,), daemon=True).start()
+        threading.Thread(target=self._do_search, args=(keyword, page), daemon=True).start()
         
-    def _display_results(self, keyword, songs):
+    def _display_results(self, keyword, songs, page=0):
         """显示搜索结果"""
         self.songs = songs
         self.delete_btn.config(state=tk.DISABLED)
@@ -1616,89 +2093,93 @@ class MusicPlayer:
         
         # 添加歌曲到Treeview，设置不同颜色标签
         for i, song in enumerate(songs):
+            self._ensure_preview_mark(song)
             tag = "preview" if song.get("is_preview") else "free"
             self.song_tree.insert("", tk.END, text=song["display"], tags=(tag,))
         
         # 配置标签颜色（根据主题）
-        if self.current_theme == "dark":
-            self.song_tree.tag_configure("free", background="#2e4a2e", foreground="#81c784")  # 暗绿
-            self.song_tree.tag_configure("preview", background="#3d3d3d", foreground="#9e9e9e")  # 暗灰
-        else:
-            self.song_tree.tag_configure("free", background="#e8f5e9", foreground="#2e7d32")  # 淡绿色
-            self.song_tree.tag_configure("preview", background="#f5f5f5", foreground="#9e9e9e")  # 淡灰色
+        self._configure_song_tree_tags()
         
         self.auto_play_index = 0
+        self.current_page = page
+        self.current_search_keyword = keyword
+        self.current_search_page = page
+        self.result_title_var.set("搜索结果")
         self.current_keyword_var.set(f"搜索: {keyword}")
-        self.status_var.set(f"找到 {len(songs)} 首歌曲")
+        self._update_page_display()
+        page_hint = "" if page == 0 else f"（第 {page + 1} 页）"
+        self.status_var.set(self._preview_status_text(f"找到 {len(songs)} 首歌曲{page_hint}", songs))
         
-    def _do_search(self, keyword):
+    def _do_search(self, keyword, page=0):
+        """搜索关键词；网易云失败或无结果时自动回退到百度/QQ音乐。"""
         search_url = "https://music.163.com/api/search/get/web"
         params = {
             "s": keyword,
             "type": 1,
-            "offset": 0,
+            "offset": page * 20,
             "total": "true",
             "limit": 20
         }
-        
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://music.163.com/"
         }
-        
+
+        song_list = []
+        source_name = "网易云音乐"
+
         try:
             response = requests.get(search_url, params=params, headers=headers, timeout=10)
             data = response.json()
-            
             if data.get("code") == 200 and data.get("result"):
-                songs = data["result"].get("songs", [])
-                
-                if not songs:
-                    self.root.after(0, lambda: self.status_var.set("未找到相关歌曲"))
-                    return
-                
-                # 构建歌曲列表
-                song_list = []
-                for song in songs:
+                for song in data["result"].get("songs", []):
                     name = song.get("name", "未知")
                     artists = ", ".join([a.get("name", "未知") for a in song.get("artists", [])])
-                    duration_ms = song.get("duration", 0)
-                    duration_sec = duration_ms // 1000
-                    mins = duration_sec // 60
-                    secs = duration_sec % 60
-                    
-                    # 检查歌曲权限：fee=1(VIP), fee=8(无版权/试听)
-                    fee = song.get("fee", 0)
-                    is_preview = fee in [1, 8]  # VIP或无版权可能只能试听
-                    preview_tag = " [试听]" if is_preview else ""
-                    
-                    display_text = f"{name} - {artists} ({mins}:{secs:02d}){preview_tag}"
-                    
+                    duration_sec = (song.get("duration") or 0) // 1000
+                    is_preview = _preview_from_meta(song, fee=song.get("fee", 0))  # VIP / 数字专辑 / 无版权，只能试听
+                    display = f"{name} - {artists} ({duration_sec // 60}:{duration_sec % 60:02d})"
+                    if is_preview:
+                        display += " [试听]"
                     song_list.append({
                         "name": name,
                         "artist": artists,
                         "id": song.get("id"),
-                        "display": display_text,
+                        "display": display,
                         "is_preview": is_preview,
-                        "duration": duration_sec
+                        "duration": duration_sec,
+                        "source": "netease"
                     })
-                
-                # 缓存搜索结果
-                self.search_results[keyword] = song_list
-                
-                # 添加到历史
-                self.root.after(0, lambda: self._add_to_history(keyword))
-                
-                # 显示结果
-                self.root.after(0, lambda: self._display_results(keyword, song_list))
-            else:
-                self.root.after(0, lambda: self.status_var.set("搜索失败"))
-                
         except Exception as e:
-            error_msg = f"搜索错误: {e}"
-            self.root.after(0, lambda msg=error_msg: self.status_var.set(msg))
-        finally:
+            print(f"网易云搜索失败，尝试备用源: {e}")
+
+        # 网易云失败或无结果时，按同一关键词依次尝试备用源
+        if not song_list:
+            for name, func in (("百度音乐", self._search_baidu_music),
+                               ("QQ音乐", self._search_qq_music)):
+                try:
+                    fallback = func([keyword], page)
+                except Exception as e:
+                    print(f"{name}搜索失败: {e}")
+                    continue
+                if fallback:
+                    song_list = fallback[:20]
+                    source_name = name
+                    break
+
+        if not song_list:
+            msg = "未找到相关歌曲" if page == 0 else f"未找到相关歌曲（第 {page + 1} 页）"
+            self.root.after(0, lambda text=msg: self.status_var.set(text))
             self.root.after(0, lambda: self.search_btn.config(state=tk.NORMAL))
+            return
+
+        self.search_results[(keyword, page)] = song_list
+        if page == 0:
+            self.root.after(0, lambda: self._add_to_history(keyword))
+        self.root.after(0, lambda: self._display_results(keyword, song_list, page))
+        page_hint = "" if page == 0 else f"，第 {page + 1} 页"
+        status = f"找到 {len(song_list)} 首歌曲（来自{source_name}）{page_hint}"
+        self.root.after(0, lambda text=status: self.status_var.set(text))
+        self.root.after(0, lambda: self.search_btn.config(state=tk.NORMAL))
             
     def _on_tree_select(self, event):
         """单击歌曲时，将歌名显示到搜索栏"""
@@ -1709,7 +2190,8 @@ class MusicPlayer:
             if 0 <= index < len(self.songs):
                 song = self.songs[index]
                 self.search_var.set(song["name"])
-                self.status_var.set(f"已选择: {song['name']} - {song['artist']}")
+                hint = "  [试听，可点「🎵 完整版」或右键下载完整音频]" if song.get("is_preview") else ""
+                self.status_var.set(f"已选择: {song['name']} - {song['artist']}{hint}")
                 if song.get("source") == "local":
                     self.delete_btn.config(state=tk.NORMAL)
                 else:
@@ -2116,6 +2598,286 @@ class MusicPlayer:
             print(f"下载检查失败: {e}")
             return None, temp_file, False
 
+    @staticmethod
+    def _probe_duration(path):
+        """读取音频时长（秒），失败返回 0。"""
+        try:
+            from mutagen import File as MutagenFile
+            audio = MutagenFile(path)
+            if audio is not None and getattr(audio, "info", None) is not None:
+                return float(audio.info.length)
+        except Exception:
+            pass
+        return 0.0
+
+    def _lrc_text_for_song(self, song):
+        """后台线程中同步抓取指定歌曲的 LRC 文本（复用现有纯网络方法），失败返回空串。"""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://music.163.com/",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        name = song.get("name") or ""
+        artist = song.get("artist") or ""
+        try:
+            lrc = None
+            if song.get("id"):
+                lrc = self._try_get_lyric_by_id(song.get("id"), headers)
+            if not lrc:
+                for query in (f"{name} {artist}", name, f"{artist} {name}"):
+                    if not query.strip():
+                        continue
+                    lrc = self._search_and_get_lyric_exact_match(query, name, artist, headers, limit=5)
+                    if lrc:
+                        break
+            return lrc or ""
+        except Exception as e:
+            print(f"获取歌词失败: {e}")
+            return ""
+
+    def _download_full_with_musicdl_async(self, song, save_dir=None, safe_name=None,
+                                          allow_switch_play=False):
+        """用 musicdl 多源搜索并下载完整版 MP3（针对试听歌曲从别的音源补全）。
+
+        后台线程执行；所有 UI 操作一律通过 root.after 回到主线程。
+        会自动跳过仍为试听片段（<60s 或远短于期望时长）的结果，逐个尝试候选。
+        """
+        if not MUSICDL_AVAILABLE:
+            self.root.after(0, lambda: messagebox.showinfo(
+                "musicdl 未安装",
+                "未检测到 musicdl，无法下载完整版。\n\n请在命令行执行：\n"
+                "    pip install musicdl\n\n然后重启程序即可使用。"))
+            return
+
+        song_name = song.get("name", "")
+        artist = song.get("artist", "")
+        if safe_name is None:
+            safe_name = _make_song_dir_name(song_name, artist)
+        if save_dir is None:
+            save_dir = os.path.join(APP_DIR, "download", safe_name)
+        os.makedirs(save_dir, exist_ok=True)
+        dl_dir = os.path.join(APP_DIR, "musicdl_downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        search_query = f"{song_name} {artist}".strip()
+        expected_duration = int(song.get("duration") or 0)
+
+        self.root.after(0, lambda: self.status_var.set(
+            f"🔎 musicdl 正在多源搜索完整版：{song_name} - {artist}"))
+        self.root.after(0, self._set_full_download_busy, True)
+
+        def _bg():
+            try:
+                # 全部默认音源统一落到 musicdl_downloads，避免散落到 musicdl_outputs
+                sources = ['MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient',
+                           'KuwoMusicClient', 'QianqianMusicClient']
+                client = MusicDlClient(init_music_clients_cfg={
+                    src: {'work_dir': dl_dir} for src in sources
+                })
+                results = client.search(keyword=search_query) or {}
+                all_songs = []
+                for _src, lst in results.items():
+                    for s in (lst or []):
+                        all_songs.append(s)
+                if not all_songs:
+                    self.root.after(0, lambda: messagebox.showinfo(
+                        "下载结果", f"musicdl 未找到《{song_name} - {artist}》的可下载完整版，"
+                                   "可换个关键词搜索后再试。"))
+                    self.root.after(0, self._set_full_download_busy, False)
+                    return
+
+                target_artist = (artist or "").lower().strip()
+
+                def _artist_of(s):
+                    return (getattr(s, 'singers', '') or getattr(s, 'artist', '') or '').lower().strip()
+
+                def _rank(s):
+                    a = _artist_of(s)
+                    matched = bool(target_artist) and (target_artist in a or a in target_artist)
+                    is_mp3 = (getattr(s, 'ext', '') or '').lower().lstrip('.') == 'mp3'
+                    return (0 if matched else 1, 0 if is_mp3 else 1)
+
+                candidates = sorted(all_songs, key=_rank)[:8]
+
+                final_audio_path = None
+                duration = 0.0
+                for cand in candidates:
+                    try:
+                        downloaded = client.download(song_infos=[cand]) or []
+                    except Exception as e:
+                        print(f"musicdl 候选下载失败: {e}")
+                        continue
+                    for d in downloaded:
+                        save_path = getattr(d, 'save_path', None)
+                        if not save_path or not os.path.exists(save_path):
+                            continue
+                        duration = self._probe_duration(save_path)
+                        too_short = (
+                            (duration > 0 and duration < 60)
+                            or (expected_duration > 60 and 0 < duration < expected_duration * 0.6)
+                        )
+                        if too_short:
+                            print(f"musicdl 结果仍疑似试听({duration:.1f}s)，尝试下一候选: {save_path}")
+                            continue
+                        import shutil
+                        ext = os.path.splitext(save_path)[1].lower() or '.mp3'
+                        if ext not in ('.mp3', '.wav'):
+                            ext = '.mp3'
+                        final_audio_path = os.path.join(save_dir, f"{safe_name}{ext}")
+                        shutil.copy2(save_path, final_audio_path)
+                        break
+                    if final_audio_path:
+                        break
+
+                if not final_audio_path:
+                    self.root.after(0, lambda: messagebox.showwarning(
+                        "下载结果", "musicdl 找到的资源均为试听片段或下载失败，未保存文件。\n"
+                                   "可换关键词搜索后再试。"))
+                    self.root.after(0, self._set_full_download_busy, False)
+                    return
+
+                ext = os.path.splitext(final_audio_path)[1].lower()
+                if duration <= 0:
+                    duration = self._probe_duration(final_audio_path)
+
+                # 歌词按「目标歌曲」单独抓取，不再误用当前播放歌曲的歌词
+                lrc_text = self._lrc_text_for_song(song)
+                lrc_path = os.path.join(save_dir, f"{safe_name}.lrc")
+                try:
+                    with open(lrc_path, "w", encoding="utf-8") as f:
+                        f.write(lrc_text or "")
+                except Exception as e:
+                    print(f"保存歌词失败: {e}")
+
+                try:
+                    _db_upsert_downloaded_song(song, safe_name, ext,
+                                               duration=duration, source="musicdl")
+                except Exception as e:
+                    print(f"保存元数据到 SQLite 失败: {e}")
+
+                # 清除试听标记
+                song["is_preview"] = False
+                song["display"] = (song.get("display") or "").replace(" [试听]", "")
+
+                def _on_done():
+                    self._set_full_download_busy(False)
+                    self._update_song_display()
+                    self._refresh_local_view_if_active()
+                    self.status_var.set(f"✅ 完整版已下载：{safe_name}（{duration:.0f}秒）")
+                    if allow_switch_play and self.current_song is song:
+                        if messagebox.askyesno(
+                            "下载完成",
+                            f"完整版已下载完成！\n\n歌曲：{song_name} - {artist}\n"
+                            f"时长：{duration:.0f} 秒\n\n是否立即切换到完整版播放？"
+                        ):
+                            self._switch_to_full_audio(final_audio_path, song)
+                    else:
+                        messagebox.showinfo(
+                            "下载完成",
+                            f"完整版已保存到：\n{final_audio_path}\n\n"
+                            f"时长：{duration:.0f} 秒\n"
+                            f"歌词：{'已自动匹配' if lrc_text else '未找到，可稍后在本地歌曲里搜索'}"
+                        )
+
+                self.root.after(0, _on_done)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self.root.after(0, lambda: messagebox.showerror("下载失败", f"musicdl 下载出错：{e}"))
+                self.root.after(0, self._set_full_download_busy, False)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _set_full_download_busy(self, busy):
+        """下载期间禁用完整版按钮，避免重复触发。"""
+        btn = getattr(self, "full_download_btn", None)
+        if btn is not None:
+            try:
+                btn.config(state=tk.DISABLED if busy else tk.NORMAL)
+            except tk.TclError:
+                pass
+
+    def _switch_to_full_audio(self, audio_path, song):
+        """把当前播放切换到刚下载的完整版音频。"""
+        try:
+            pygame.mixer.music.stop()
+            pygame.mixer.music.load(audio_path)
+            self.current_temp_file = audio_path
+            self.music_duration = self._probe_duration(audio_path) or 180
+            song["is_preview"] = False
+            self._update_song_display()
+            self.play_start_time = time_module.time()
+            pygame.mixer.music.play()
+            self.status_var.set("🔄 已切换到完整版音频")
+        except Exception as e:
+            print(f"切换到完整版播放失败: {e}")
+            self.status_var.set("⚠️ 切换播放失败，请手动从本地歌曲列表选择")
+
+    def _download_full_selected(self):
+        """下载列表里选中歌曲的完整版（尤其针对 [试听] 歌曲）。"""
+        if not MUSICDL_AVAILABLE:
+            messagebox.showinfo(
+                "musicdl 未安装",
+                "未检测到 musicdl，无法下载完整版。\n\n请在命令行执行：\n"
+                "    pip install musicdl\n\n然后重启程序即可使用。")
+            return
+        selection = self.song_tree.selection()
+        if not selection:
+            messagebox.showwarning("提示", "请先在歌曲列表中选择一首歌曲")
+            return
+        index = int(self.song_tree.index(selection[0]))
+        if not (0 <= index < len(self.songs)):
+            return
+        song = self.songs[index]
+        if song.get("source") == "local":
+            messagebox.showinfo("提示", "选中的是本地歌曲，本身已是完整音频，无需下载完整版")
+            return
+        song_name = song.get("name", "")
+        artist = song.get("artist", "")
+        is_preview = bool(song.get("is_preview"))
+        hint = "该歌曲被标记为试听（通常只有 30 秒片段）" if is_preview else "该歌曲可正常播放"
+        safe_name = _make_song_dir_name(song_name, artist)
+        if not messagebox.askyesno(
+            "下载完整版 (musicdl)",
+            f"将用 musicdl 从多个音源搜索并下载完整版 MP3：\n\n"
+            f"《{song_name} - {artist}》\n{hint}\n\n"
+            f"保存目录：download / {safe_name}\n\n是否继续？"
+        ):
+            return
+        save_dir = os.path.join(APP_DIR, "download", safe_name)
+        self._download_full_with_musicdl_async(
+            song, save_dir, safe_name,
+            allow_switch_play=(self.current_song is song))
+
+    def _play_selected_song(self):
+        """右键菜单：播放选中的歌曲。"""
+        selection = self.song_tree.selection()
+        if selection:
+            self._play_song(int(self.song_tree.index(selection[0])))
+
+    def _on_song_right_click(self, event):
+        """歌曲列表右键菜单。"""
+        item = self.song_tree.identify_row(event.y)
+        if not item:
+            return
+        self.song_tree.selection_set(item)
+        self.song_tree.focus(item)
+        try:
+            index = int(self.song_tree.index(item))
+            if 0 <= index < len(self.songs):
+                song = self.songs[index]
+                self.search_var.set(song.get("name", ""))
+                self.delete_btn.config(
+                    state=tk.NORMAL if song.get("source") == "local" else tk.DISABLED)
+                hint = "  [试听，建议下载完整版]" if song.get("is_preview") else ""
+                self.status_var.set(f"已选择: {song.get('name')} - {song.get('artist')}{hint}")
+        except (ValueError, tk.TclError):
+            pass
+        try:
+            self.song_context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.song_context_menu.grab_release()
+        return "break"
+
     def _do_play(self, song):
         song_name = f"{song['name']} - {song['artist']}"
         self.root.after(0, lambda: self.status_var.set(f"🎵 正在获取播放链接: {song_name}"))
@@ -2155,10 +2917,11 @@ class MusicPlayer:
             self.root.after(0, lambda: self.play_btn.config(state=tk.NORMAL))
             return
         
-        # 如果是试听版本，更新歌曲显示
+        # 如果是试听版本，标记但不自动下载补全（用户可手动在“下载MP3”中使用 musicdl 下载）
         if is_preview:
             song["is_preview"] = True
             self.root.after(0, lambda: self._update_song_display())
+            self.root.after(0, lambda: self.status_var.set("⚠️ 检测到试听版（30s），如需完整版请点击“下载MP3”使用 musicdl 下载"))
         
         try:
             self.root.after(0, lambda sn=current_song_name: self.status_var.set(f"🎧 正在加载: {sn}"))
@@ -2370,51 +3133,108 @@ class MusicPlayer:
             self._on_tree_select(None)
         
     def _on_f10(self, event=None):
-        """Ctrl+F10: 停止播放并隐藏界面"""
-        self._stop()
-        self.root.withdraw()
-        # 隐藏浮动窗口
+        """Ctrl+F10: 停止播放并隐藏界面（完全隐藏，不显示任何图标）"""
+        try:
+            self._stop()
+        except Exception as e:
+            print(f"隐藏前停止播放失败: {e}")
+        try:
+            self.root.withdraw()
+        except Exception as e:
+            print(f"隐藏主界面失败: {e}")
+        # 隐藏浮动窗口（保留实例，F12 可再次显示）
         if self.floating_lyric_window:
-            self.floating_lyric_window.withdraw()
+            try:
+                if self.floating_lyric_window.winfo_exists():
+                    self.floating_lyric_window.withdraw()
+            except Exception:
+                pass
         return "break"
     
     def _on_f11(self, event=None):
         """Ctrl+F11: 显示界面"""
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
+        try:
+            self.root.deiconify()
+            self.root.state("normal")  # 兼容被最小化而不是 withdraw 的情况
+            self.root.lift()
+            # 临时置顶确保从其他窗口后面恢复，随后取消置顶
+            self.root.attributes("-topmost", True)
+            self.root.after(250, lambda: self._safe_set_topmost(False))
+            self.root.focus_force()
+        except Exception as e:
+            print(f"恢复主界面失败: {e}")
         # 主界面显示后，隐藏浮动窗口
         if self.floating_lyric_window:
-            self.floating_lyric_window.withdraw()
+            try:
+                self.floating_lyric_window.withdraw()
+            except Exception:
+                pass
+        if hasattr(self, "status_var"):
+            self.status_var.set("已恢复主界面")
         return "break"
+
+    def _safe_set_topmost(self, value):
+        try:
+            self.root.attributes("-topmost", value)
+        except Exception:
+            pass
     
     def _on_f12(self, event=None):
         """Ctrl+F12: 隐藏界面，只显示浮动歌词栏"""
-        self.root.withdraw()
-        # 如果浮动窗口存在但被隐藏，显示它并更新位置
+        try:
+            self.root.withdraw()
+        except Exception as e:
+            print(f"隐藏主界面失败: {e}")
+
+        # 浮动窗口可能已被双击关闭，先校验可用性
         if self.floating_lyric_window:
-            self.floating_lyric_window.deiconify()
-            # 更新到保存的位置
-            if self.floating_lyric_pos and "x" in self.floating_lyric_pos and "y" in self.floating_lyric_pos:
-                try:
+            try:
+                alive = self.floating_lyric_window.winfo_exists()
+            except Exception:
+                alive = False
+            if not alive:
+                self.floating_lyric_window = None
+                self.floating_lyric_label = None
+                self._floating_update_id = None
+
+        if self.floating_lyric_window:
+            try:
+                self.floating_lyric_window.deiconify()
+                self.floating_lyric_window.attributes("-topmost", True)
+                # 更新到保存的位置
+                if self.floating_lyric_pos and "x" in self.floating_lyric_pos and "y" in self.floating_lyric_pos:
                     screen_width = self.floating_lyric_window.winfo_screenwidth()
                     screen_height = self.floating_lyric_window.winfo_screenheight()
-                    # 先更新一下窗口尺寸信息
                     self.floating_lyric_window.update_idletasks()
                     width = self.floating_lyric_window.winfo_width()
                     height = self.floating_lyric_window.winfo_height()
                     x = max(0, min(self.floating_lyric_pos["x"], screen_width - width))
                     y = max(0, min(self.floating_lyric_pos["y"], screen_height - height))
-                    print(f"恢复浮动窗口位置: {x}, {y}")
                     self.floating_lyric_window.geometry(f"+{x}+{y}")
-                except Exception as e:
-                    print(f"恢复浮动窗口位置失败: {e}")
-            self._update_floating_lyric()
+                self._render_floating_lyric()
+                self._schedule_floating_update()
+            except Exception as e:
+                print(f"恢复浮动歌词失败: {e}")
         else:
             # 如果浮动窗口不存在，创建它
             self._show_floating_lyric()
         return "break"
-    
+
+    def _schedule_floating_update(self):
+        """只保留一个浮动歌词刷新定时器，避免多次 F12 后重复叠加。"""
+        if not self.floating_lyric_window:
+            return
+        if self._floating_update_id:
+            try:
+                self.floating_lyric_window.after_cancel(self._floating_update_id)
+            except Exception:
+                pass
+        try:
+            self._floating_update_id = self.floating_lyric_window.after(
+                500, self._update_floating_lyric)
+        except Exception:
+            self._floating_update_id = None
+
     def _show_floating_lyric(self):
         """显示浮动歌词窗口"""
         if self.floating_lyric_window is None:
@@ -2472,28 +3292,39 @@ class MusicPlayer:
         if self.floating_lyric_label and self.floating_lyric_label.winfo_exists():
             self.floating_lyric_label.config(fg=self._current_playing_color)
         
-        # 更新歌词内容
-        if self.current_lyrics:
-            current_time = self._get_current_time()
-            current_lyric_text = self._get_current_lyric_text(current_time)
-            if current_lyric_text:
-                self.floating_lyric_label.config(text=current_lyric_text)
-            elif self.current_song:
-                self.floating_lyric_label.config(text=f"{self.current_song['name']} - {self.current_song['artist']}")
-        elif self.current_song:
-            self.floating_lyric_label.config(text=f"{self.current_song['name']} - {self.current_song['artist']}")
-        
-        self.floating_lyric_window.after(500, self._update_floating_lyric)
-    
-    def _update_floating_lyric(self):
-        """更新浮动歌词"""
-        if self.floating_lyric_window and self.floating_lyric_label:
+        # 更新歌词内容并安排定时刷新
+        self._render_floating_lyric()
+        self._schedule_floating_update()
+
+    def _render_floating_lyric(self):
+        """只渲染当前歌词，不负责定时器。"""
+        if not self.floating_lyric_window or not self.floating_lyric_label:
+            return
+        try:
+            if not self.floating_lyric_window.winfo_exists():
+                self.floating_lyric_window = None
+                self.floating_lyric_label = None
+                self._floating_update_id = None
+                return
             if self.current_lyrics:
                 current_time = self._get_current_time()
                 current_lyric_text = self._get_current_lyric_text(current_time)
                 if current_lyric_text:
                     self.floating_lyric_label.config(text=current_lyric_text)
-            self.floating_lyric_window.after(500, self._update_floating_lyric)
+                elif self.current_song:
+                    self.floating_lyric_label.config(
+                        text=f"{self.current_song['name']} - {self.current_song['artist']}")
+            elif self.current_song:
+                self.floating_lyric_label.config(
+                    text=f"{self.current_song['name']} - {self.current_song['artist']}")
+        except Exception as e:
+            print(f"更新浮动歌词失败: {e}")
+
+    def _update_floating_lyric(self):
+        """定时器回调：渲染一次并安排下一次。"""
+        self._floating_update_id = None
+        self._render_floating_lyric()
+        self._schedule_floating_update()
     
     def _get_current_time(self):
         """获取当前播放时间（秒），基于play_start_time计算（支持跳转）"""
@@ -2544,9 +3375,15 @@ class MusicPlayer:
     def _on_floating_close(self, event=None):
         """关闭浮动窗口并显示主界面"""
         if self.floating_lyric_window:
+            if self._floating_update_id:
+                try:
+                    self.floating_lyric_window.after_cancel(self._floating_update_id)
+                except Exception:
+                    pass
             self.floating_lyric_window.destroy()
             self.floating_lyric_window = None
             self.floating_lyric_label = None
+            self._floating_update_id = None
         self._on_f11()
     
     def _download_current_song(self):
@@ -2559,27 +3396,33 @@ class MusicPlayer:
         download_root = os.path.join(APP_DIR, "download")
         os.makedirs(download_root, exist_ok=True)
         
-        safe_name = f"{song['name']} - {song['artist']}"
-        for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|']:
-            safe_name = safe_name.replace(char, '_')
-        safe_name = safe_name.strip()
-        if not safe_name:
-            safe_name = "unknown"
-        
+        safe_name = _make_song_dir_name(song.get("name"), song.get("artist"))
+
         song_dir = os.path.join(download_root, safe_name)
         os.makedirs(song_dir, exist_ok=True)
         
         # 使用当前播放的临时文件路径
         temp_file = self.current_temp_file or os.path.join(APP_DIR, "temp_music.mp3")
+
+        # 如果当前播放的是试听版，优先尝试用 musicdl 下载完整版
+        if song.get("is_preview") and MUSICDL_AVAILABLE:
+            confirm = messagebox.askyesno(
+                "检测到试听版",
+                f"当前歌曲《{song['name']} - {song['artist']}》检测到为试听版（30秒）。\n\n"
+                f"是否使用 musicdl 下载完整版？\n"
+                f"（下载完成后会提示，不会自动切换当前播放）"
+            )
+            if confirm:
+                self._download_full_with_musicdl_async(song, song_dir, safe_name,
+                                                      allow_switch_play=True)
+                return
         
         # 根据临时文件的扩展名决定保存的文件类型
         file_ext = os.path.splitext(temp_file)[1].lower()
         if file_ext == '.wav':
             audio_path = os.path.join(song_dir, f"{safe_name}.wav")
-            audio_key = "local_wav"
         else:  # mp3
             audio_path = os.path.join(song_dir, f"{safe_name}.mp3")
-            audio_key = "local_mp3"
         
         if not os.path.exists(temp_file):
             messagebox.showerror("错误", "临时音乐文件不存在，无法下载")
@@ -2612,62 +3455,170 @@ class MusicPlayer:
             self.status_var.set("下载失败")
             return
         
-        meta_path = os.path.join(song_dir, f"{safe_name}.json")
-        metadata = {
-            "name": song["name"],
-            "artist": song["artist"],
-            "id": song["id"],
-            "duration": song.get("duration", 0),
-            audio_key: f"{safe_name}{file_ext}",
-            "local_lrc": f"{safe_name}.lrc",
-            "dir_name": safe_name
-        }
         try:
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(metadata, f, ensure_ascii=False, indent=2)
+            _db_upsert_downloaded_song(song, safe_name, file_ext, source="local")
         except Exception as e:
-            messagebox.showerror("错误", f"保存元数据失败: {e}")
+            messagebox.showerror("错误", f"保存元数据到SQLite失败: {e}")
             self.status_var.set("下载失败")
             return
         
+        self._refresh_local_view_if_active()
         self.status_var.set(f"已下载: {safe_name}")
         messagebox.showinfo("成功", f"已下载到:\n{song_dir}")
     
+    def _refresh_local_view_if_active(self):
+        """下载完成后，若当前正显示本地歌曲，则按统一规则重新加载并排序。"""
+        if getattr(self, "result_title_var", None) and self.result_title_var.get() == "本地歌曲":
+            self._load_local_songs(getattr(self, "current_page", 0))
+
+    def _update_sort_control(self):
+        """同步排序按钮文字与下拉菜单的选中状态。"""
+        if not hasattr(self, "sort_btn"):
+            return
+        key = getattr(self, "local_sort_key", "name")
+        arrow = "↓" if getattr(self, "local_sort_reverse", False) else "↑"
+        self.sort_btn.config(text=f"🔀 排序: {LOCAL_SORT_SHORT_LABELS.get(key, '歌名')}{arrow}")
+        if hasattr(self, "local_sort_var"):
+            self.local_sort_var.set(key)
+        if hasattr(self, "local_sort_reverse_var"):
+            self.local_sort_reverse_var.set(getattr(self, "local_sort_reverse", False))
+
+    def _show_sort_menu(self):
+        """弹出本地歌曲排序菜单。"""
+        if not hasattr(self, "sort_menu"):
+            return
+        self._update_sort_control()
+        try:
+            x = self.sort_btn.winfo_rootx()
+            y = self.sort_btn.winfo_rooty() + self.sort_btn.winfo_height()
+            self.sort_menu.tk_popup(x, y)
+        finally:
+            try:
+                self.sort_menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _toggle_local_sort_order(self):
+        """下拉菜单里切换升序/降序。"""
+        self.local_sort_reverse = bool(self.local_sort_reverse_var.get())
+        self._apply_local_sort()
+
+    def _song_mtime(self, song):
+        """取歌曲文件（或目录）的修改时间，用于“按时间”排序。"""
+        if "_mtime" in song:
+            return song["_mtime"]
+        value = 0
+        for path in (song.get("mp3_path"), song.get("dir_path")):
+            if path and os.path.exists(path):
+                try:
+                    value = os.path.getmtime(path)
+                    break
+                except Exception:
+                    pass
+        song["_mtime"] = value
+        return value
+
+    @staticmethod
+    def _song_size(song_or_path):
+        """取音频文件大小（字节），用于“按文件大小”排序；优先用已缓存的 size。"""
+        if isinstance(song_or_path, dict):
+            cached = song_or_path.get("size")
+            if cached is not None:
+                return int(cached)
+            path = song_or_path.get("mp3_path")
+        else:
+            path = song_or_path
+        try:
+            return os.path.getsize(path) if path and os.path.exists(path) else 0
+        except (OSError, TypeError, ValueError):
+            return 0
+
+    def _sort_local_songs_list(self, songs):
+        """按当前选择的字段排序本地歌曲列表（歌名作次级排序键保证稳定）。"""
+        key = getattr(self, "local_sort_key", "name")
+        reverse = getattr(self, "local_sort_reverse", False)
+
+        if key == "name":
+            songs.sort(key=lambda s: _song_sort_key(s.get("artist") or ""))
+            songs.sort(key=lambda s: _song_sort_key(s.get("name") or ""), reverse=reverse)
+            return
+        if key == "artist":
+            songs.sort(key=lambda s: _song_sort_key(s.get("name") or ""))
+            songs.sort(key=lambda s: _song_sort_key(s.get("artist") or ""), reverse=reverse)
+            return
+
+        # 其余字段：先按歌名排好作为次级顺序，再按主字段稳定排序
+        songs.sort(key=lambda s: _song_sort_key(s.get("name") or ""))
+        if key == "duration":
+            main = lambda s: int(s.get("duration") or 0)
+        elif key == "mtime":
+            main = lambda s: self._song_mtime(s)
+        elif key == "size":
+            main = lambda s: self._song_size(s)
+        elif key == "ext":
+            main = lambda s: (s.get("ext") or "").lower()
+        elif key == "lyric":
+            main = lambda s: 1 if s.get("has_lrc") else 0
+        elif key == "source":
+            main = lambda s: (s.get("db_source") or "").lower()
+        elif key == "added":
+            main = lambda s: s.get("added") or ""
+        else:
+            return
+        songs.sort(key=main, reverse=reverse)
+
+    def _apply_local_sort(self):
+        """对已加载的本地歌曲重新排序并回到第一页。"""
+        if not hasattr(self, "all_local_songs") or not self.all_local_songs:
+            return
+        self._sort_local_songs_list(self.all_local_songs)
+        self.current_page = 0
+        self._show_local_page(0)
+        self._update_sort_control()
+        label = LOCAL_SORT_SHORT_LABELS.get(getattr(self, "local_sort_key", "name"), "歌名")
+        order = "降序" if getattr(self, "local_sort_reverse", False) else "升序"
+        self.status_var.set(f"已按{label}{order}排列，共 {len(self.all_local_songs)} 首本地歌曲")
+
+    def _sort_local_songs(self, key):
+        """在排序菜单中切换排序字段。"""
+        if key not in LOCAL_SORT_DEFAULTS:
+            return
+        if key != getattr(self, "local_sort_key", None):
+            self.local_sort_key = key
+            self.local_sort_reverse = LOCAL_SORT_DEFAULTS[key]
+        self._update_sort_control()
+
+        # 若当前不是本地歌曲列表，先加载再应用新排序
+        if (self.result_title_var.get() != "本地歌曲"
+                or not getattr(self, "all_local_songs", None)):
+            self._load_local_songs(0)
+            return
+        self._apply_local_sort()
+
     def _load_local_songs(self, page=0):
         """加载本地已下载的歌曲列表"""
         download_root = os.path.join(APP_DIR, "download")
         if not os.path.exists(download_root):
             self._show_custom_dialog("提示", "暂无本地歌曲，请先下载歌曲", "info")
             return
-        
+
+        # 把旧版遗留目录补录进 SQLite，然后只从数据库读取元数据
+        _db_sync_from_disk()
         local_songs = []
-        for dir_name in os.listdir(download_root):
+        for meta in _db_get_songs():
+            dir_name = meta.get("dir_name")
+            if not dir_name:
+                continue
             dir_path = os.path.join(download_root, dir_name)
             if not os.path.isdir(dir_path):
                 continue
-            
-            json_path = os.path.join(dir_path, f"{dir_name}.json")
-            if not os.path.exists(json_path):
-                json_path = os.path.join(dir_path, f"{dir_name}.json")
-            
-            meta_path = None
-            for f in os.listdir(dir_path):
-                if f.endswith('.json'):
-                    meta_path = os.path.join(dir_path, f)
-                    break
-            
-            if not meta_path or not os.path.exists(meta_path):
-                continue
-            
+
             try:
-                with open(meta_path, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                
-                name = meta.get("name", dir_name)
-                artist = meta.get("artist", "未知")
-                duration = meta.get("duration", 0)
+                name = meta.get("song_name") or dir_name
+                artist = meta.get("artist") or "未知"
+                duration = meta.get("duration") or 0
                 if duration:
-                    duration_sec = duration // 1000 if duration > 1000 else duration
+                    duration_sec = int(duration // 1000 if duration > 1000 else duration)
                 else:
                     duration_sec = 0
                 mins = duration_sec // 60
@@ -2715,10 +3666,15 @@ class MusicPlayer:
                 duration_text = f" ({mins}:{secs:02d})" if mins > 0 else ""
                 display_text = f"[本地] {name} - {artist}{duration_text}"
                 
+                lrc_name = meta.get("lrc_path") or f"{dir_name}.lrc"
+                lrc_path = os.path.join(dir_path, lrc_name)
+                if not os.path.exists(lrc_path):
+                    lrc_path = None
+
                 local_songs.append({
                     "name": name,
                     "artist": artist,
-                    "id": meta.get("id"),
+                    "id": meta.get("song_id"),
                     "display": display_text,
                     "is_preview": False,
                     "duration": duration_sec,
@@ -2726,7 +3682,13 @@ class MusicPlayer:
                     "dir_name": dir_name,
                     "dir_path": dir_path,
                     "mp3_path": audio_path,  # 统一使用 mp3_path 字段，可以是 .mp3 或 .wav
-                    "lrc_path": os.path.join(dir_path, meta.get("local_lrc", f"{dir_name}.lrc"))
+                    "lrc_path": lrc_path,
+                    # 新增排序维度所需字段
+                    "size": self._song_size(audio_path),
+                    "ext": os.path.splitext(audio_path)[1].lower(),
+                    "has_lrc": bool(lrc_path),
+                    "db_source": (meta.get("source") or "").lower(),
+                    "added": meta.get("downloaded_at") or "",
                 })
             except Exception as e:
                 print(f"读取 {dir_name} 元数据失败: {e}")
@@ -2735,6 +3697,10 @@ class MusicPlayer:
         if not local_songs:
             self._show_custom_dialog("提示", "暂无本地歌曲，请先下载歌曲", "info")
             return
+        
+        # 按当前选中的排序字段排列（默认按歌名拼音升序）
+        self._sort_local_songs_list(local_songs)
+        self._update_sort_control()
         
         # 保存所有本地歌曲
         self.all_local_songs = local_songs
@@ -2768,10 +3734,7 @@ class MusicPlayer:
         for song in page_songs:
             self.song_tree.insert("", tk.END, text=song["display"], tags=("local",))
         
-        if self.current_theme == "dark":
-            self.song_tree.tag_configure("local", background="#1a3a5c", foreground="#64b5f6")
-        else:
-            self.song_tree.tag_configure("local", background="#e3f2fd", foreground="#1565c0")
+        self._configure_song_tree_tags()
         
         self._update_page_display()
     
@@ -2832,10 +3795,12 @@ class MusicPlayer:
                     except:
                         pass
                 
-                meta = {"name": name, "artist": artist, "id": None, "duration": duration_sec * 1000, audio_key: f"{file_name}{file_ext}"}
-                meta_path = os.path.join(song_dir, f"{file_name}.json")
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump(meta, f, ensure_ascii=False, indent=2)
+                _db_upsert_song(
+                    name, artist, file_name, duration=duration_sec,
+                    local_mp3=f"{file_name}{file_ext}" if audio_key == "local_mp3" else None,
+                    local_wav=f"{file_name}{file_ext}" if audio_key == "local_wav" else None,
+                    song_id=None, source="local"
+                )
                 imported_count += 1
             except Exception as e:
                 print(f"导入失败: {e}")
@@ -3192,14 +4157,8 @@ class MusicPlayer:
                         millis = int((time_sec - int(time_sec)) * 1000)
                         f.write(f"[{minutes:02d}:{seconds:02d}.{millis:03d}]{text}\n")
             
-            # 更新元数据
-            meta_path = os.path.join(song_dir, self.current_song.get("dir_name", "unknown") + ".json")
-            if os.path.exists(meta_path):
-                with open(meta_path, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                meta["local_lrc"] = lrc_filename
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump(meta, f, ensure_ascii=False, indent=2)
+            # 更新 SQLite 中的歌词路径
+            _db_update_lrc(self.current_song.get("dir_name"), lrc_filename)
             
             # 更新歌曲信息中的歌词路径
             self.current_song["lrc_path"] = lrc_path
@@ -3264,7 +4223,7 @@ class MusicPlayer:
         
         def set_color(color, btn=None):
             """设置颜色"""
-            self.lyric_tree.tag_configure("playing", foreground=color, anchor="center", font=("Microsoft YaHei", 15, "bold"))
+            self.lyric_tree.tag_configure("playing", foreground=color, font=("Microsoft YaHei", 15, "bold"))
             self._current_playing_color = color
             current_preview.config(bg=color)
             self.status_var.set(f"歌词高亮颜色已设置为: {color}")
@@ -3334,17 +4293,8 @@ class MusicPlayer:
             os.remove(lrc_path)
             print(f"已删除歌词文件: {lrc_path}")
             
-            # 更新元数据
-            song_dir = self.current_song.get("dir_path")
-            if song_dir:
-                meta_path = os.path.join(song_dir, self.current_song.get("dir_name", "unknown") + ".json")
-                if os.path.exists(meta_path):
-                    with open(meta_path, "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                    if "local_lrc" in meta:
-                        del meta["local_lrc"]
-                    with open(meta_path, "w", encoding="utf-8") as f:
-                        json.dump(meta, f, ensure_ascii=False, indent=2)
+            # 更新 SQLite：清空歌词路径
+            _db_update_lrc(self.current_song.get("dir_name"), None)
             
             # 更新歌曲信息
             self.current_song["lrc_path"] = None
@@ -3368,37 +4318,104 @@ class MusicPlayer:
         return result
     
     def _show_about_dialog(self):
-        """显示关于对话框，说明程序功能和快捷键"""
+        """显示关于对话框：内容可滚动、底部按钮常驻、窗口可移动/调整大小。"""
         dialog = tk.Toplevel(self.root)
         dialog.title("关于 - MP3 音乐播放器")
-        dialog.geometry("480x560")
         dialog.transient(self.root)
-        dialog.grab_set()
-        dialog.resizable(False, False)
-        
-        dialog.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - 480) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 560) // 2
-        dialog.geometry(f"+{x}+{y}")
-        
-        tk.Label(dialog, text="🎵 MP3 音乐播放器",
-                 font=("Microsoft YaHei", 16, "bold"), fg="#1976D2").pack(pady=(20, 5))
-        tk.Label(dialog, text="版本 1.0.0 制作：丁丁", font=("Microsoft YaHei", 9), fg="#666").pack()
-        
-        ttk.Separator(dialog, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=30, pady=10)
-        
-        func_frame = tk.Frame(dialog)
-        func_frame.pack(padx=30, anchor="w")
-        tk.Label(func_frame, text="📋 程序功能", font=("Microsoft YaHei", 10, "bold"), fg="#333").pack(anchor="w")
-        for feat in ["• 搜索和播放网络音乐", "• 下载 MP3 音乐到本地",
-                     "• 导入/管理本地歌曲目录（支持MP3/WAV）", "• 自动搜索歌词（LRC）",
-                     "• 桌面悬浮歌词显示（支持拖拽）", "• 自定义歌词字体颜色"]:
-            tk.Label(func_frame, text=feat, font=("Microsoft YaHei", 9), fg="#555").pack(anchor="w")
-        
-        shortcut_frame = tk.Frame(dialog)
-        shortcut_frame.pack(padx=30, pady=(10, 0), anchor="w")
-        tk.Label(shortcut_frame, text="⌨ 快捷键 / 操作", font=("Microsoft YaHei", 10, "bold"), fg="#333").pack(anchor="w")
+        dialog.resizable(True, True)          # 允许拖动窗口、调整大小
+        dialog.minsize(460, 360)             # 缩小到下限仍保留操作区
+
+        # 背景色跟随当前主题
+        theme = getattr(self, "current_theme", "light")
+        if theme == "dark":
+            bg, fg_head, fg_body = "#2d2d2d", "#90caf9", "#e0e0e0"
+        elif theme == "qqmusic":
+            bg, fg_head, fg_body = "#0a0a0a", "#00bfff", "#d0d0d0"
+        else:
+            bg, fg_head, fg_body = "#ffffff", "#1976D2", "#555555"
+        dialog.configure(bg=bg)
+
+        def _close_dialog():
+            dialog.unbind_all("<MouseWheel>")
+            dialog.destroy()
+
+        # 底部按钮区：固定不动，任何尺寸下都能看到并点击
+        bottom = tk.Frame(dialog, bg=bg)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 12))
+        ttk.Button(bottom, text="确定", command=_close_dialog, width=15).pack()
+        ttk.Label(bottom, text="提示：可用鼠标滚轮上下浏览，窗口可拖动/拉大",
+                  font=("Microsoft YaHei", 8), foreground="#888").pack(pady=(6, 0))
+
+        # 可滚动内容区（Canvas + Scrollbar + 内部 Frame）
+        container = tk.Frame(dialog, bg=bg)
+        container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(container, bg=bg, highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(container, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        content = tk.Frame(canvas, bg=bg)
+        win_id = canvas.create_window((0, 0), window=content, anchor="nw")
+
+        def _refresh_scrollregion():
+            # 滚动区域宽度取「内容宽度」与「可视宽度」的较大值，避免右侧文字被裁
+            try:
+                bbox = canvas.bbox("all")
+                if bbox:
+                    w = max(bbox[2], canvas.winfo_width(), 420)
+                    canvas.configure(scrollregion=(0, 0, w, bbox[3]))
+            except tk.TclError:
+                pass
+
+        def _on_content_configure(_event=None):
+            _refresh_scrollregion()
+
+        def _on_canvas_configure(event):
+            try:
+                canvas.itemconfig(win_id, width=max(event.width, 420))
+            except tk.TclError:
+                pass
+            _refresh_scrollregion()
+
+        content.bind("<Configure>", _on_content_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
+
+        def _on_mousewheel(event):
+            # Windows: event.delta 为 120 的倍数；方向取反使向下滚=内容下移
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            return "break"
+
+        # 绑定到整个对话框，鼠标在任意子控件上滚动都生效
+        dialog.bind_all("<MouseWheel>", _on_mousewheel)
+        dialog.protocol("WM_DELETE_WINDOW", _close_dialog)
+
+        # ---- 内容 ----
+        tk.Label(content, text="🎵 MP3 音乐播放器",
+                 font=("Microsoft YaHei", 16, "bold"), fg=fg_head, bg=bg).pack(pady=(16, 4))
+        tk.Label(content, text=f"版本 {APP_VERSION}  制作：丁丁",
+                 font=("Microsoft YaHei", 9), fg=fg_body, bg=bg).pack()
+
+        ttk.Separator(content, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=24, pady=10)
+
+        tk.Label(content, text="📋 程序功能", font=("Microsoft YaHei", 10, "bold"),
+                 fg=fg_head, bg=bg).pack(anchor="w", padx=24)
+        for feat in ["• 搜索和播放网络音乐（多源自动切换）", "• 下载 MP3 音乐到本地",
+                     "• 试听歌曲一键下载完整版（musicdl 多源补全）",
+                     "• 导入/管理本地歌曲（9 种排序：歌名/歌手/时长/时间/大小/格式/歌词/来源/入库）",
+                     "• 最新流行/试听歌曲快速识别与标记", "• 自动搜索歌词（LRC）",
+                     "• 桌面悬浮歌词显示（支持拖拽）", "• 三种主题、自定义歌词字体颜色",
+                     "• 歌曲列表右键菜单：播放 / 下载完整版",
+                     "• SQLite 元数据管理，安全补录不删文件"]:
+            tk.Label(content, text=feat, font=("Microsoft YaHei", 9), fg=fg_body, bg=bg,
+                     justify=tk.LEFT).pack(anchor="w", padx=32)
+
+        tk.Label(content, text="⌨ 快捷键 / 操作", font=("Microsoft YaHei", 10, "bold"),
+                 fg=fg_head, bg=bg).pack(anchor="w", padx=24, pady=(14, 0))
         for sc in ["• 搜索框 Enter：搜索歌曲", "• 双击歌曲：播放",
+                   "• 右键歌曲：播放 / 下载完整版 (musicdl)",
+                   "• 「🎵 完整版」按钮：为试听歌曲下载完整 MP3",
                    "• 进度条点击/拖拽：跳转位置", "• 悬浮歌词双击：显示主界面",
                    "",
                    "  全局热键（即使窗口隐藏也能响应）:",
@@ -3407,10 +4424,25 @@ class MusicPlayer:
                    "• Ctrl+F10：停止播放并隐藏界面",
                    "• Ctrl+F11：显示主界面",
                    "• Ctrl+F12：隐藏界面仅显示浮动歌词"]:
-            tk.Label(shortcut_frame, text=sc, font=("Microsoft YaHei", 9), fg="#555").pack(anchor="w")
-        
-        ok_btn = ttk.Button(dialog, text="确定", command=dialog.destroy, width=15)
-        ok_btn.pack(pady=20)
+            tk.Label(content, text=sc, font=("Microsoft YaHei", 9), fg=fg_body, bg=bg,
+                     justify=tk.LEFT).pack(anchor="w", padx=32)
+
+        # ---- 初始尺寸：按内容自适应，且不超过屏幕可用高度，居中并限制在屏幕内 ----
+        dialog.update_idletasks()
+        req_h = content.winfo_reqheight() + 90   # 内容 + 标题栏/按钮区余量
+        screen_w = dialog.winfo_screenwidth()
+        screen_h = dialog.winfo_screenheight()
+        win_w = 500
+        win_h = min(max(req_h, 420), max(int(screen_h * 0.85), 420))
+        x = max(0, (screen_w - win_w) // 2)
+        y = max(0, (screen_h - win_h) // 2)
+        dialog.geometry(f"{win_w}x{win_h}+{x}+{y}")
+        dialog.update_idletasks()
+        _refresh_scrollregion()
+
+        dialog.grab_set()
+        # 初始把滚动条置顶
+        canvas.yview_moveto(0)
         
     def _delete_selected_song(self):
         """删除选中的本地歌曲目录"""
@@ -3437,7 +4469,7 @@ class MusicPlayer:
         song_name = f"{song['name']} - {song['artist']}"
         confirm = messagebox.askyesno(
             "确认删除",
-            f"确定要删除以下歌曲吗？\n\n{song_name}\n\n将删除该目录下的MP3、LRC和JSON文件，此操作不可恢复！",
+            f"确定要删除以下歌曲吗？\n\n{song_name}\n\n将删除该目录下的MP3、LRC文件和数据库中的元数据，此操作不可恢复！",
         )
         
         if not confirm:
@@ -3446,7 +4478,8 @@ class MusicPlayer:
         try:
             import shutil
             shutil.rmtree(dir_path)
-            
+            _db_delete_song(song.get("dir_name"))
+
             was_playing = (self.current_song and self.current_song.get("dir_path") == dir_path)
             if was_playing:
                 self.stop_flag = True
@@ -3504,7 +4537,7 @@ class MusicPlayer:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    root.title("音乐播放器")
+    root.title(f"音乐播放器 v{APP_VERSION}")
     root.geometry("850x700")
     root.resizable(True, True)
     

@@ -1,0 +1,7 @@
+requests
+pygame-ce
+mutagen
+keyboard
+pillow
+# 可选：为试听歌曲下载完整版 MP3（不装也不影响其余功能）
+musicdl
