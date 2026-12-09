@@ -18,9 +18,17 @@ temp_music.mp3
 download_metadata.db
 download_metadata.db.bak_*
 
+# 个人运行时数据（程序自动生成，不入库）
+config.json
+search_history.json
+*.csv
+
 # 其他独立子项目与个人资料
 XMusicDownloader/
 .workbuddy/
 .vscode/
 视频说明.mp4
 *.bak_*
+StockWidget.ico
+fix_json.py
+install_func.txt
