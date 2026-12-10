@@ -6,6 +6,11 @@ __pycache__/
 build/
 dist/
 *.rar
+*.exe
+
+# 临时文件目录（播放缓存、构建/测试产物统一放这里）
+temp/
+temp_music*.mp3
 
 # 运行时数据 / 下载内容
 download/
@@ -14,7 +19,6 @@ musicdl_outputs/
 musicdownload/
 test_json_clean*/
 上传_v1.1.0/
-temp_music.mp3
 download_metadata.db
 download_metadata.db.bak_*
 

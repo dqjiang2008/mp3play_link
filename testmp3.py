@@ -11,7 +11,7 @@ import sqlite3
 import locale
 import queue
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # musicdl 可用标志
 try:
@@ -19,6 +19,17 @@ try:
     MUSICDL_AVAILABLE = True
 except ImportError:
     MUSICDL_AVAILABLE = False
+
+# 完整版下载窗口使用的音源映射（中文名 -> musicdl 客户端类名）
+MUSICDL_SOURCE_MAP = {
+    "网易云音乐": "NeteaseMusicClient",
+    "QQ音乐": "QQMusicClient",
+    "酷狗音乐": "KugouMusicClient",
+    "酷我音乐": "KuwoMusicClient",
+    "咪咕音乐": "MiguMusicClient",
+    "千千音乐": "QianqianMusicClient",
+}
+MUSICDL_SOURCE_CN = {v: k for k, v in MUSICDL_SOURCE_MAP.items()}
 
 
 def get_app_dir():
@@ -59,6 +70,17 @@ CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 # SQLite 元数据库（替代原来每首歌一个 JSON 文件）
 DB_FILE = os.path.join(APP_DIR, "download_metadata.db")
 DOWNLOAD_ROOT = os.path.join(APP_DIR, "download")
+# 临时文件目录（播放缓存等，统一放在 temp 下，保持主目录整洁）
+TEMP_DIR = os.path.join(APP_DIR, "temp")
+os.makedirs(TEMP_DIR, exist_ok=True)
+# 支持的音频扩展名（无损格式直接保留原文件，不做转码）
+AUDIO_EXTS = (".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".ape", ".wma")
+# 临时下载目录（搜索/下载过程中的中间文件，退出时统一清理）
+TEMP_DL_DIR = os.path.join(TEMP_DIR, "musicdl_downloads")
+LEGACY_TEMP_DL_DIRS = (
+    os.path.join(APP_DIR, "musicdl_downloads"),
+    os.path.join(APP_DIR, "musicdl_outputs"),
+)
 
 try:
     locale.setlocale(locale.LC_COLLATE, "zh_CN.UTF-8")
@@ -184,13 +206,15 @@ def _db_upsert_downloaded_song(song, dir_name, file_ext, duration=None, source="
     """下载统一规则：目录名固定为“歌名 - 歌手”，元数据直接取搜索结果，不再猜测。"""
     file_ext = file_ext.lower()
     audio_name = f"{dir_name}{file_ext}"
+    is_wav = file_ext == ".wav"
     _db_upsert_song(
         song.get("name") or dir_name,
         song.get("artist") or "未知",
         dir_name,
         duration=duration if duration is not None else (song.get("duration") or 0),
-        local_mp3=audio_name if file_ext == ".mp3" else None,
-        local_wav=audio_name if file_ext == ".wav" else None,
+        # local_mp3 记录主音频文件名，无损格式（flac 等）同样写在这里，不做转码
+        local_mp3=None if is_wav else audio_name,
+        local_wav=audio_name if is_wav else None,
         lrc_path=f"{dir_name}.lrc",
         song_id=song.get("id"),
         source=source
@@ -311,10 +335,12 @@ def _db_sync_from_disk():
             mp3_file = wav_file = lrc_file = None
             for f in os.listdir(dir_path):
                 low = f.lower()
-                if low.endswith('.mp3') and mp3_file is None:
-                    mp3_file = f
-                elif low.endswith('.wav') and wav_file is None:
-                    wav_file = f
+                if low.endswith('.wav'):
+                    if wav_file is None:
+                        wav_file = f
+                elif low.endswith(AUDIO_EXTS):
+                    if mp3_file is None:
+                        mp3_file = f
                 elif low.endswith('.lrc') and lrc_file is None:
                     lrc_file = f
             audio_file = mp3_file or wav_file
@@ -499,7 +525,14 @@ class MusicPlayer:
             style.configure("Treeview", background="#1e1e1e", foreground="#ffffff", fieldbackground="#1e1e1e")
             style.configure("Treeview.Heading", background="#3d3d3d", foreground="#ffffff")
             style.configure("TEntry", fieldbackground="#1e1e1e", foreground="#ffffff")
+            style.configure("TCombobox", fieldbackground="#1e1e1e", background="#3d3d3d",
+                            foreground="#ffffff", arrowcolor="#ffffff")
+            style.map("TCombobox", fieldbackground=[("readonly", "#1e1e1e")],
+                      foreground=[("readonly", "#ffffff")])
+            style.configure("TCheckbutton", background="#2d2d2d", foreground="#ffffff")
             style.configure("TProgressbar", background="#4CAF50", troughcolor="#3d3d3d")
+            style.configure("Horizontal.TScale", background="#4CAF50", troughcolor="#1e1e1e",
+                            bordercolor="#555555", lightcolor="#3d3d3d", darkcolor="#1e1e1e")
             style.configure("Lyric.Treeview", background="#1e1e1e", foreground="#ffffff", fieldbackground="#1e1e1e")
             self.root.configure(bg="#2d2d2d")
             if hasattr(self, 'progress_canvas'):
@@ -519,7 +552,14 @@ class MusicPlayer:
             style.configure("Treeview", background="#141414", foreground="#ffffff", fieldbackground="#141414")
             style.configure("Treeview.Heading", background="#1e1e1e", foreground="#00bfff")
             style.configure("TEntry", fieldbackground="#1e1e1e", foreground="#ffffff")
+            style.configure("TCombobox", fieldbackground="#1e1e1e", background="#222222",
+                            foreground="#00bfff", arrowcolor="#00bfff")
+            style.map("TCombobox", fieldbackground=[("readonly", "#1e1e1e")],
+                      foreground=[("readonly", "#00bfff")])
+            style.configure("TCheckbutton", background="#0a0a0a", foreground="#00bfff")
             style.configure("TProgressbar", background="#00bfff", troughcolor="#222222")
+            style.configure("Horizontal.TScale", background="#00bfff", troughcolor="#141414",
+                            bordercolor="#333333", lightcolor="#222222", darkcolor="#141414")
             style.configure("Lyric.Treeview", background="#141414", foreground="#ffffff", fieldbackground="#141414")
             self.root.configure(bg="#0a0a0a")
             if hasattr(self, 'progress_canvas'):
@@ -538,7 +578,14 @@ class MusicPlayer:
             style.configure("Treeview", background="#ffffff", foreground="#000000", fieldbackground="#ffffff")
             style.configure("Treeview.Heading", background="#e0e0e0", foreground="#000000")
             style.configure("TEntry", fieldbackground="#ffffff", foreground="#000000")
+            style.configure("TCombobox", fieldbackground="#ffffff", background="#e0e0e0",
+                            foreground="#000000", arrowcolor="#000000")
+            style.map("TCombobox", fieldbackground=[("readonly", "#ffffff")],
+                      foreground=[("readonly", "#000000")])
+            style.configure("TCheckbutton", background="#f0f0f0", foreground="#000000")
             style.configure("TProgressbar", background="#4CAF50", troughcolor="#e0e0e0")
+            style.configure("Horizontal.TScale", background="#4CAF50", troughcolor="#e0e0e0",
+                            bordercolor="#cccccc", lightcolor="#ffffff", darkcolor="#cccccc")
             style.configure("Lyric.Treeview", background="#f5f5f5", foreground="#000000", fieldbackground="#f5f5f5")
             self.root.configure(bg="#f0f0f0")
             if hasattr(self, 'progress_canvas'):
@@ -564,7 +611,16 @@ class MusicPlayer:
                 self._status_bar_widget.configure(bg="#0a0a0a", fg="#00bfff")
             else:
                 self._status_bar_widget.configure(bg="#4CAF50", fg="white")
-        
+
+        # 完整版下载窗口已打开时，同步窗口底色
+        fv_win = getattr(self, '_fv_window', None)
+        if fv_win is not None:
+            try:
+                if fv_win.winfo_exists():
+                    fv_win.configure(bg={"dark": "#2d2d2d", "qqmusic": "#0a0a0a"}.get(theme, "#f0f0f0"))
+            except Exception:
+                pass
+
     def _load_history(self):
         """从文件加载搜索历史"""
         try:
@@ -584,7 +640,7 @@ class MusicPlayer:
             print(f"保存历史记录失败: {e}")
             
     def _on_close(self):
-        """窗口关闭时保存历史"""
+        """窗口关闭时保存历史，并清理临时下载文件（只保留 download 里正式下载的歌曲）"""
         self._save_history()
         self._save_config()
         # 停止播放
@@ -592,6 +648,10 @@ class MusicPlayer:
         if pygame.mixer.get_init():
             pygame.mixer.music.stop()
             pygame.mixer.quit()
+        try:
+            self._cleanup_all_temp_files()
+        except Exception as e:
+            print(f"退出清理临时文件失败: {e}")
         self.root.destroy()
         
     def _set_window_icon(self):
@@ -794,7 +854,7 @@ class MusicPlayer:
         self.download_btn.pack(side=tk.LEFT, padx=5)
 
         # 用 musicdl 从其他音源补全试听歌曲的完整音频
-        self.full_download_btn = ttk.Button(control_frame, text="🎵 完整版", command=self._download_full_selected)
+        self.full_download_btn = ttk.Button(control_frame, text="🎵 完整版", command=self._open_full_version_window)
         self.full_download_btn.pack(side=tk.LEFT, padx=5)
         
         self.local_btn = ttk.Button(control_frame, text="📁 本地歌曲", command=self._load_local_songs)
@@ -2656,7 +2716,7 @@ class MusicPlayer:
         if save_dir is None:
             save_dir = os.path.join(APP_DIR, "download", safe_name)
         os.makedirs(save_dir, exist_ok=True)
-        dl_dir = os.path.join(APP_DIR, "musicdl_downloads")
+        dl_dir = TEMP_DL_DIR
         os.makedirs(dl_dir, exist_ok=True)
         search_query = f"{song_name} {artist}".strip()
         expected_duration = int(song.get("duration") or 0)
@@ -2670,9 +2730,10 @@ class MusicPlayer:
                 # 全部默认音源统一落到 musicdl_downloads，避免散落到 musicdl_outputs
                 sources = ['MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient',
                            'KuwoMusicClient', 'QianqianMusicClient']
-                client = MusicDlClient(init_music_clients_cfg={
-                    src: {'work_dir': dl_dir} for src in sources
-                })
+                client = MusicDlClient(
+                    music_sources=sources,
+                    init_music_clients_cfg={src: {'work_dir': dl_dir} for src in sources},
+                )
                 results = client.search(keyword=search_query) or {}
                 all_songs = []
                 for _src, lst in results.items():
@@ -2720,7 +2781,8 @@ class MusicPlayer:
                             continue
                         import shutil
                         ext = os.path.splitext(save_path)[1].lower() or '.mp3'
-                        if ext not in ('.mp3', '.wav'):
+                        # 无损格式（flac/ape 等）保留原扩展名，不做转码
+                        if ext not in AUDIO_EXTS:
                             ext = '.mp3'
                         final_audio_path = os.path.join(save_dir, f"{safe_name}{ext}")
                         shutil.copy2(save_path, final_audio_path)
@@ -2812,6 +2874,1074 @@ class MusicPlayer:
             print(f"切换到完整版播放失败: {e}")
             self.status_var.set("⚠️ 切换播放失败，请手动从本地歌曲列表选择")
 
+    # ================= 完整版搜索下载窗口 =================
+    @staticmethod
+    def _fv_attr(obj, key, default=""):
+        """兼容 dict / SongInfo 对象两种结果结构，安全取值。"""
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default) if hasattr(obj, key) else default
+
+    @staticmethod
+    def _fv_size_mb(text):
+        """把 "12.52 MB" 之类的体积文本解析成 MB 数值。"""
+        try:
+            return float(str(text).split()[0])
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _fv_dur_secs(text):
+        """把 "00:05:28" / "05:28" 之类的时长文本解析成秒。"""
+        parts = str(text).strip().split(":")
+        try:
+            nums = [int(float(p)) for p in parts if p != ""]
+        except Exception:
+            return 0
+        secs = 0
+        for n in nums:
+            secs = secs * 60 + n
+        return secs
+
+    def _open_full_version_window(self):
+        """点击「🎵 完整版」：打开搜索下载窗口，默认带入当前播放歌曲。"""
+        if not MUSICDL_AVAILABLE:
+            messagebox.showinfo(
+                "musicdl 未安装",
+                "未检测到 musicdl，无法下载完整版。\n\n请在命令行执行：\n"
+                "    pip install musicdl\n\n然后重启程序即可使用。")
+            return
+
+        existing = getattr(self, "_fv_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.deiconify()
+            existing.lift()
+            existing.focus_force()
+            return
+
+        # 默认关键词：优先当前播放歌曲，其次列表选中歌曲
+        keyword = ""
+        cur = getattr(self, "current_song", None)
+        if cur:
+            keyword = f"{cur.get('name', '')} {cur.get('artist', '')}".strip()
+        if not keyword:
+            selection = self.song_tree.selection()
+            if selection:
+                idx = int(self.song_tree.index(selection[0]))
+                if 0 <= idx < len(self.songs):
+                    s = self.songs[idx]
+                    keyword = f"{s.get('name', '')} {s.get('artist', '')}".strip()
+
+        theme = getattr(self, "current_theme", "light")
+        if theme == "dark":
+            bg = "#2d2d2d"
+        elif theme == "qqmusic":
+            bg = "#0a0a0a"
+        else:
+            bg = "#f0f0f0"
+
+        win = tk.Toplevel(self.root)
+        self._fv_window = win
+        win.title("🎵 完整版下载")
+        win.transient(self.root)
+        win.configure(bg=bg)
+        win.minsize(900, 540)
+        win.protocol("WM_DELETE_WINDOW", self._fv_close)
+
+        self._fv_keyword_var = tk.StringVar(value=keyword)
+        self._fv_scope_var = tk.StringVar(value="勾选")
+        self._fv_status_var = tk.StringVar(value="输入歌名或歌手后点击搜索")
+        self._fv_songs = {}
+        self._fv_pool = []
+        self._fv_clients = {}
+        self._fv_source_vars = []
+        self._fv_pending = set()
+        self._fv_search_token = 0
+        self._fv_row_seq = 0
+
+        # 搜索行
+        search_row = ttk.Frame(win, padding=(12, 10, 12, 4))
+        search_row.pack(fill=tk.X)
+        ttk.Label(search_row, text="搜索:").pack(side=tk.LEFT, padx=(0, 6))
+        entry = ttk.Entry(search_row, textvariable=self._fv_keyword_var)
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        entry.bind("<Return>", lambda e: self._fv_start_search())
+        self._fv_search_btn = ttk.Button(search_row, text="🔎 搜索", command=self._fv_start_search)
+        self._fv_search_btn.pack(side=tk.LEFT)
+
+        # 音源选择行
+        src_row = ttk.Frame(win, padding=(12, 2, 12, 4))
+        src_row.pack(fill=tk.X)
+        ttk.Label(src_row, text="音源:").pack(side=tk.LEFT, padx=(0, 6))
+        for cn in MUSICDL_SOURCE_MAP.keys():
+            var = tk.BooleanVar(value=True)
+            cb = ttk.Checkbutton(src_row, text=cn, variable=var)
+            cb.pack(side=tk.LEFT, padx=3)
+            self._fv_source_vars.append((cn, MUSICDL_SOURCE_MAP[cn], var))
+
+        # 操作行
+        op_row = ttk.Frame(win, padding=(12, 2, 12, 6))
+        op_row.pack(fill=tk.X)
+        ttk.Label(op_row, text="下载范围:").pack(side=tk.LEFT, padx=(0, 4))
+        scope = ttk.Combobox(op_row, textvariable=self._fv_scope_var, width=8,
+                             values=["勾选", "全选", "未勾选"], state="readonly")
+        scope.pack(side=tk.LEFT)
+        self._fv_download_btn = ttk.Button(op_row, text="⬇️ 下载选中内容", command=self._fv_download)
+        self._fv_download_btn.pack(side=tk.RIGHT)
+
+        # 右侧试听检查面板：下载后确认是否为完整音频
+        self._fv_results = []
+        self._fv_preview_path = None
+        self._fv_preview_len = 0.0
+        self._fv_preview_base = 0.0
+        self._fv_preview_expected = 0
+        self._fv_preview_playing = False
+        self._fv_preview_owns_mixer = False
+        self._fv_preview_dragging = False
+        self._fv_preview_loading_scale = False
+        self._fv_preview_timer = None
+
+        preview = ttk.LabelFrame(win, text="🎧 试听检查", padding=(10, 8), width=320)
+        preview.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 12), pady=(0, 6))
+        preview.pack_propagate(False)
+        self._fv_preview_frame = preview
+
+        ttk.Label(preview, text="已下载结果:").pack(anchor="w")
+        self._fv_preview_combo_var = tk.StringVar(value="暂无下载结果")
+        self._fv_preview_combo = ttk.Combobox(preview, textvariable=self._fv_preview_combo_var,
+                                              values=[], state="readonly")
+        self._fv_preview_combo.pack(fill=tk.X, pady=(2, 8))
+        self._fv_preview_combo.bind("<<ComboboxSelected>>", self._fv_preview_on_pick)
+
+        self._fv_preview_title_var = tk.StringVar(value="下载完成后可在此试听")
+        ttk.Label(preview, textvariable=self._fv_preview_title_var,
+                  wraplength=280, justify=tk.LEFT,
+                  font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
+
+        self._fv_preview_info_var = tk.StringVar(value="—")
+        ttk.Label(preview, textvariable=self._fv_preview_info_var,
+                  wraplength=280, justify=tk.LEFT).pack(anchor="w", pady=(6, 8))
+
+        self._fv_preview_scale = ttk.Scale(preview, from_=0, to=100, orient=tk.HORIZONTAL,
+                                           command=self._fv_preview_on_scale)
+        self._fv_preview_scale.pack(fill=tk.X)
+        self._fv_preview_scale.bind("<ButtonPress-1>", self._fv_preview_scale_press)
+        self._fv_preview_scale.bind("<ButtonRelease-1>", self._fv_preview_scale_release)
+
+        self._fv_preview_time_var = tk.StringVar(value="00:00 / 00:00")
+        ttk.Label(preview, textvariable=self._fv_preview_time_var).pack(anchor="w", pady=(2, 8))
+
+        preview_btns = ttk.Frame(preview)
+        preview_btns.pack(fill=tk.X)
+        self._fv_preview_btn = ttk.Button(preview_btns, text="▶ 播放", command=self._fv_preview_toggle)
+        self._fv_preview_btn.pack(side=tk.LEFT)
+        ttk.Button(preview_btns, text="⏹ 停止", command=self._fv_preview_stop).pack(side=tk.LEFT, padx=4)
+        ttk.Button(preview_btns, text="🔁 重播", command=self._fv_preview_replay).pack(side=tk.LEFT)
+
+        self._fv_preview_del_btn = ttk.Button(preview, text="🗑 删除当前下载",
+                                              command=self._fv_preview_delete, state=tk.DISABLED)
+        self._fv_preview_del_btn.pack(fill=tk.X, pady=(8, 0))
+
+        ttk.Label(preview, text="拖动进度条可跳到任意位置，用来确认音频是否完整。",
+                  wraplength=280, justify=tk.LEFT).pack(anchor="w", pady=(10, 0))
+        ttk.Label(preview, text="不需要的下载可点「🗑 删除当前下载」，文件与目录会一并清除。",
+                  wraplength=280, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
+
+        # 结果表格
+        table_frame = ttk.Frame(win, padding=(12, 0, 12, 6))
+        table_frame.pack(fill=tk.BOTH, expand=True)
+        columns = ("sel", "name", "artist", "album", "fmt", "size", "dur", "source")
+        tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="extended")
+        self._fv_tree = tree
+        headings = {
+            "sel": "选择", "name": "歌曲名", "artist": "歌手", "album": "专辑",
+            "fmt": "格式", "size": "大小", "dur": "时长", "source": "来源",
+        }
+        widths = {"sel": 44, "name": 186, "artist": 106, "album": 116,
+                  "fmt": 50, "size": 72, "dur": 58, "source": 70}
+        for col in columns:
+            tree.heading(col, text=headings[col], anchor="center")
+            tree.column(col, width=widths[col],
+                        anchor="w" if col in ("name", "artist", "album") else "center",
+                        stretch=(col in ("name", "album")))
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        xs = ttk.Scrollbar(table_frame, orient="horizontal", command=tree.xview)
+        xs.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        tree.configure(yscrollcommand=sb.set, xscrollcommand=xs.set)
+        tree.bind("<Button-1>", self._fv_on_click)
+        tree.bind("<Double-Button-1>", self._fv_on_double_click)
+
+        # 底部状态 + 进度
+        bottom = ttk.Frame(win, padding=(12, 0, 12, 10))
+        bottom.pack(fill=tk.X, side=tk.BOTTOM)
+        self._fv_progress = ttk.Progressbar(bottom, mode="indeterminate")
+        self._fv_progress.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(bottom, textvariable=self._fv_status_var).pack(anchor="w")
+        ttk.Label(bottom,
+                  text="💡 下载完成可直接播放；关闭窗口后点主界面「📁 本地歌曲」也能再次播放。").pack(anchor="w")
+
+        self._center_window(win, 1080, 640)
+
+        if keyword:
+            win.after(120, self._fv_start_search)
+
+    def _fv_close(self):
+        """关闭完整版下载窗口。"""
+        self._fv_preview_stop(quiet=True)
+        win = getattr(self, "_fv_window", None)
+        if win is not None and win.winfo_exists():
+            try:
+                self._fv_progress.stop()
+            except Exception:
+                pass
+            win.destroy()
+        self._fv_window = None
+
+    # ---------------- 试听检查面板 ----------------
+
+    @staticmethod
+    def _fv_fmt_time(secs):
+        secs = max(0, int(secs or 0))
+        return f"{secs // 60:02d}:{secs % 60:02d}"
+
+    def _fv_preview_set_results(self, results):
+        """下载完成后把结果填入试听面板，并自动载入第一首。"""
+        self._fv_results = list(results or [])
+        if not hasattr(self, "_fv_preview_combo"):
+            return
+        if hasattr(self, "_fv_preview_del_btn"):
+            self._fv_preview_del_btn.config(
+                state=tk.NORMAL if self._fv_results else tk.DISABLED)
+        labels = [f"{r.get('name', '')} - {r.get('artist', '')}" for r in self._fv_results]
+        self._fv_preview_combo.configure(values=labels)
+        if not labels:
+            self._fv_preview_combo_var.set("暂无下载结果")
+            self._fv_preview_title_var.set("下载完成后可在此试听")
+            self._fv_preview_info_var.set("—")
+            self._fv_preview_path = None
+            self._fv_preview_len = 0.0
+            self._fv_preview_set_scale_max(0)
+            return
+        self._fv_preview_combo.current(0)
+        self._fv_preview_load(self._fv_results[0])
+
+    def _fv_remove_result(self, idx):
+        """从试听面板的下载结果里移除一项，并自动切到相邻歌曲。"""
+        if idx < 0 or idx >= len(self._fv_results):
+            return
+        del self._fv_results[idx]
+        labels = [f"{r.get('name', '')} - {r.get('artist', '')}" for r in self._fv_results]
+        self._fv_preview_combo.configure(values=labels)
+        if hasattr(self, "_fv_preview_del_btn"):
+            self._fv_preview_del_btn.config(
+                state=tk.NORMAL if self._fv_results else tk.DISABLED)
+        if not labels:
+            self._fv_preview_set_results([])
+            return
+        nxt = min(idx, len(labels) - 1)
+        self._fv_preview_combo.current(nxt)
+        self._fv_preview_load(self._fv_results[nxt])
+
+    def _fv_delete_files(self, item):
+        """删除下载文件与歌词；目录内没有其他音频时连目录一起删掉。"""
+        import shutil
+        path = item.get("path")
+        target_dir = item.get("dir")
+        lrc = item.get("lrc")
+        try:
+            if lrc and os.path.exists(lrc):
+                os.remove(lrc)
+        except Exception as e:
+            print(f"删除歌词失败: {e}")
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except Exception as e:
+            return False, str(e)
+        if target_dir and os.path.isdir(target_dir):
+            try:
+                left = [f for f in os.listdir(target_dir)
+                        if f.lower().endswith(AUDIO_EXTS)]
+                if left:
+                    return True, None
+                shutil.rmtree(target_dir)
+            except Exception as e:
+                return False, str(e)
+        return True, None
+
+    def _fv_preview_delete(self):
+        """删除当前试听面板里选中的下载（文件 + 目录 + 本地歌曲记录）。"""
+        if not self._fv_results:
+            self._fv_status_var.set("当前没有可删除的下载结果")
+            return
+        idx = self._fv_preview_combo.current()
+        if idx < 0 or idx >= len(self._fv_results):
+            self._fv_status_var.set("请先在「已下载结果」中选择一首")
+            return
+        item = self._fv_results[idx]
+        path = item.get("path")
+        target_dir = item.get("dir")
+        title = f"{item.get('name', '')} - {item.get('artist', '')}".strip(" -") or "未知歌曲"
+        win = getattr(self, "_fv_window", None)
+        if not messagebox.askyesno(
+            "确认删除",
+            f"确定要删除这首下载吗？\n\n{title}\n\n"
+            f"将删除音频文件、歌词与所在目录，并移除本地歌曲记录，操作不可恢复。",
+            parent=win,
+        ):
+            return
+
+        # 正在试听或主界面正在播放同一文件时先停掉，避免文件被占用
+        self._fv_preview_stop(quiet=True)
+        try:
+            cur = getattr(self, "current_song", None) or {}
+            if cur.get("mp3_path") == path:
+                self.stop_flag = True
+                self._stop_progress_update()
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+                self.is_playing = False
+                self.is_paused = False
+                self._reset_progress()
+                self.play_btn.config(text="▶ 播放")
+        except Exception as e:
+            print(f"停止播放失败: {e}")
+
+        ok, err = self._fv_delete_files(item)
+        if not ok:
+            self._fv_status_var.set(f"❌ 删除失败：{err}")
+            messagebox.showwarning("删除失败", f"{title}\n\n{err}", parent=win)
+            return
+
+        if target_dir:
+            dir_name = os.path.basename(target_dir.rstrip(os.sep))
+            if dir_name:
+                try:
+                    _db_delete_song(dir_name)
+                except Exception as e:
+                    print(f"删除数据库记录失败: {e}")
+        try:
+            self._refresh_local_view_if_active()
+        except Exception as e:
+            print(f"刷新本地列表失败: {e}")
+
+        self._fv_remove_result(idx)
+        self._fv_status_var.set(f"🗑 已删除「{title}」")
+
+    def _fv_preview_set_scale_max(self, length):
+        """重设进度条范围（避免触发回调覆盖状态）。"""
+        self._fv_preview_loading_scale = True
+        self._fv_preview_scale.configure(to=max(1.0, float(length or 0)))
+        self._fv_preview_scale.set(0)
+        self._fv_preview_loading_scale = False
+        self._fv_preview_time_var.set(f"00:00 / {self._fv_fmt_time(length)}")
+
+    def _fv_preview_on_pick(self, _event=None):
+        idx = self._fv_preview_combo.current()
+        if 0 <= idx < len(self._fv_results):
+            self._fv_preview_load(self._fv_results[idx])
+
+    def _fv_preview_load(self, item):
+        """把某个下载结果载入试听面板（不自动播放）。"""
+        self._fv_preview_stop(quiet=True)
+        path = item.get("path")
+        self._fv_preview_path = path
+        self._fv_preview_expected = int(item.get("declared") or 0)
+        title = f"{item.get('name', '')} - {item.get('artist', '')}".strip(" -")
+        self._fv_preview_title_var.set(title or "未知歌曲")
+        if not path or not os.path.exists(path):
+            self._fv_preview_info_var.set("⚠ 文件不存在，无法试听")
+            self._fv_preview_len = 0.0
+            self._fv_preview_set_scale_max(0)
+            return
+        duration = float(item.get("duration") or 0)
+        if duration <= 0:
+            duration = float(self._probe_duration(path) or 0)
+        self._fv_preview_len = duration
+        try:
+            size_mb = os.path.getsize(path) / (1024 * 1024)
+        except OSError:
+            size_mb = 0.0
+        ext = os.path.splitext(path)[1].lstrip(".").upper() or "未知"
+        info = [
+            f"格式：{ext}    大小：{size_mb:.2f} MB",
+            f"时长：{self._fv_fmt_time(duration)}（{duration:.0f} 秒）",
+            f"来源：{item.get('source') or '未知'}",
+            self._fv_preview_verdict(duration, self._fv_preview_expected),
+        ]
+        self._fv_preview_info_var.set("\n".join(info))
+        self._fv_preview_set_scale_max(duration)
+        self._fv_preview_btn.config(text="▶ 播放")
+
+    def _fv_preview_verdict(self, duration, expected=0):
+        """根据时长判断是否像完整音频（<60 秒或明显短于声明时长视为试听）。"""
+        if duration <= 0:
+            return "⚠ 读不到时长，无法判断是否完整"
+        if duration < 60:
+            return f"⚠ 只有 {duration:.0f} 秒，疑似试听片段"
+        if expected > 60 and duration < expected * 0.6:
+            return f"⚠ 比搜索结果声明时长（{expected} 秒）明显偏短，疑似不完整"
+        return "✅ 时长正常，看起来是完整音频"
+
+    def _fv_stop_main_playback(self):
+        """试听前停掉主界面播放，避免与主窗口共用混音器冲突。"""
+        try:
+            self.stop_flag = True
+            self._stop_progress_update()
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+            self.is_playing = False
+            self.is_paused = False
+            self._reset_progress()
+            self.play_btn.config(text="▶ 播放")
+        except Exception as e:
+            print(f"停止主界面播放失败: {e}")
+
+    def _fv_preview_toggle(self):
+        if not self._fv_preview_path or not os.path.exists(self._fv_preview_path):
+            self._fv_status_var.set("请先下载歌曲，再在右侧试听")
+            return
+        if self._fv_preview_playing:
+            self._fv_preview_pause()
+            return
+        pos = float(self._fv_preview_scale.get() or 0)
+        if self._fv_preview_len and pos >= self._fv_preview_len - 0.5:
+            pos = 0.0
+        self._fv_preview_play(pos)
+
+    def _fv_preview_play(self, start_pos=0.0):
+        """从指定位置开始试听（支持 mp3/ogg/flac 等格式跳转）。"""
+        self._fv_stop_main_playback()
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists():
+            return
+        if self._fv_preview_timer:
+            try:
+                win.after_cancel(self._fv_preview_timer)
+            except Exception:
+                pass
+            self._fv_preview_timer = None
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
+            pygame.mixer.music.load(self._fv_preview_path)
+        except Exception as e:
+            self._fv_preview_info_var.set(f"⚠ 无法播放该文件：{e}")
+            return
+        pos = max(0.0, float(start_pos or 0.0))
+        try:
+            if pos > 0.05:
+                pygame.mixer.music.play(start=pos)
+            else:
+                pygame.mixer.music.play()
+        except Exception:
+            # 部分格式不支持 play(start=)，退回“先播放再跳转”
+            try:
+                pygame.mixer.music.play()
+                if pos > 0.05:
+                    pygame.mixer.music.set_pos(pos)
+            except Exception:
+                try:
+                    pygame.mixer.music.play()
+                except Exception as e:
+                    self._fv_preview_info_var.set(f"⚠ 播放失败：{e}")
+                    return
+                pos = 0.0
+        self._fv_preview_base = pos
+        self._fv_preview_playing = True
+        self._fv_preview_owns_mixer = True
+        self._fv_preview_btn.config(text="⏸ 暂停")
+        self._fv_preview_set_pos(pos)
+        self._fv_preview_timer = win.after(200, self._fv_preview_tick)
+
+    def _fv_preview_pause(self):
+        if not self._fv_preview_playing:
+            return
+        try:
+            ms = pygame.mixer.music.get_pos() if pygame.mixer.get_init() else -1
+        except Exception:
+            ms = -1
+        pos = self._fv_preview_base + (max(0, ms) / 1000.0 if ms >= 0 else 0.0)
+        self._fv_preview_playing = False
+        win = getattr(self, "_fv_window", None)
+        if self._fv_preview_timer:
+            try:
+                (win or self.root).after_cancel(self._fv_preview_timer)
+            except Exception:
+                pass
+            self._fv_preview_timer = None
+        try:
+            pygame.mixer.music.pause()
+        except Exception:
+            pass
+        self._fv_preview_base = pos
+        self._fv_preview_set_pos(pos)
+        self._fv_preview_btn.config(text="▶ 播放")
+        self._fv_status_var.set(f"⏸ 已暂停于 {self._fv_fmt_time(pos)}")
+
+    def _fv_preview_stop(self, quiet=False):
+        """停止试听并复位进度（quiet=True 时不更新界面，用于换歌/关窗）。"""
+        self._fv_preview_playing = False
+        if self._fv_preview_timer:
+            try:
+                (getattr(self, "_fv_window", None) or self.root).after_cancel(
+                    self._fv_preview_timer)
+            except Exception:
+                pass
+            self._fv_preview_timer = None
+        if self._fv_preview_owns_mixer:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+            except Exception:
+                pass
+            self._fv_preview_owns_mixer = False
+        self._fv_preview_base = 0.0
+        if hasattr(self, "_fv_preview_btn"):
+            self._fv_preview_btn.config(text="▶ 播放")
+        if not quiet and hasattr(self, "_fv_preview_scale"):
+            self._fv_preview_set_scale_max(self._fv_preview_len)
+
+    def _fv_preview_replay(self):
+        if not self._fv_preview_path:
+            return
+        self._fv_preview_play(0.0)
+
+    def _fv_preview_tick(self):
+        """定时刷新进度条位置。"""
+        self._fv_preview_timer = None
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists() or not self._fv_preview_playing:
+            return
+        if not pygame.mixer.get_init():
+            return
+        try:
+            ms = pygame.mixer.music.get_pos()
+        except Exception:
+            ms = -1
+        if ms < 0:
+            self._fv_preview_playing = False
+            self._fv_preview_btn.config(text="▶ 播放")
+            self._fv_preview_set_pos(self._fv_preview_len)
+            self._fv_status_var.set("🎧 试听到结尾，若时长正常说明是完整音频")
+            return
+        pos = self._fv_preview_base + ms / 1000.0
+        if self._fv_preview_len and pos > self._fv_preview_len:
+            pos = self._fv_preview_len
+        self._fv_preview_set_pos(pos)
+        self._fv_preview_timer = win.after(200, self._fv_preview_tick)
+
+    def _fv_preview_set_pos(self, pos):
+        """更新进度条与时间文本（拖动过程中不覆盖用户操作）。"""
+        if self._fv_preview_dragging:
+            return
+        self._fv_preview_loading_scale = True
+        self._fv_preview_scale.set(min(float(pos), max(1.0, self._fv_preview_len)))
+        self._fv_preview_loading_scale = False
+        self._fv_preview_time_var.set(
+            f"{self._fv_fmt_time(pos)} / {self._fv_fmt_time(self._fv_preview_len)}")
+
+    def _fv_preview_on_scale(self, value):
+        """拖动进度条时只更新时间文本，松手后才真正跳转。"""
+        if self._fv_preview_loading_scale:
+            return
+        try:
+            pos = float(value)
+        except Exception:
+            return
+        self._fv_preview_dragging = True
+        self._fv_preview_time_var.set(
+            f"{self._fv_fmt_time(pos)} / {self._fv_fmt_time(self._fv_preview_len)}")
+
+    def _fv_preview_scale_press(self, _event=None):
+        self._fv_preview_dragging = True
+
+    def _fv_preview_scale_release(self, _event=None):
+        self._fv_preview_dragging = False
+        try:
+            pos = float(self._fv_preview_scale.get())
+        except Exception:
+            return
+        self._fv_preview_seek(pos)
+
+    def _fv_preview_seek(self, pos):
+        """跳到指定秒数，播放中则从新位置继续播放。"""
+        if not self._fv_preview_path or not os.path.exists(self._fv_preview_path):
+            return
+        pos = max(0.0, min(float(pos), float(self._fv_preview_len or 0)))
+        if self._fv_preview_playing:
+            self._fv_preview_play(pos)
+        else:
+            self._fv_preview_base = pos
+            self._fv_preview_set_pos(pos)
+            self._fv_status_var.set(f"⏩ 已定位到 {self._fv_fmt_time(pos)}，点「▶ 播放」继续")
+
+    def _fv_start_search(self):
+        """在后台线程按关键词、所选音源搜索。"""
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists():
+            return
+        keyword = self._fv_keyword_var.get().strip()
+        if not keyword:
+            messagebox.showwarning("提示", "请输入要搜索的歌名或歌手", parent=win)
+            return
+        sources = [en for _cn, en, var in self._fv_source_vars if var.get()]
+        if not sources:
+            messagebox.showwarning("提示", "请至少选择一个音乐来源", parent=win)
+            return
+
+        self._fv_search_token += 1
+        token = self._fv_search_token
+        self._fv_clients = {}
+        self._fv_pending = set(sources)
+        self._fv_row_seq = 0
+        for iid in self._fv_tree.get_children():
+            self._fv_tree.delete(iid)
+        self._fv_songs = {}
+        self._fv_pool = []
+        self._fv_search_btn.config(state=tk.DISABLED)
+        self._fv_download_btn.config(state=tk.DISABLED)
+        self._fv_progress.start(12)
+        self._fv_status_var.set(f"🔎 正在搜索：{keyword}（各音源结果会陆续显示）...")
+        threading.Thread(target=self._fv_search_worker,
+                         args=(token, keyword, sources), daemon=True).start()
+        win.after(15000, lambda: self._fv_slow_hint(token))
+
+    def _fv_slow_hint(self, token):
+        """搜索超过 15 秒时提示部分音源较慢，并允许重新搜索。"""
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists() or token != self._fv_search_token:
+            return
+        self._fv_search_btn.config(state=tk.NORMAL)
+        if self._fv_pending:
+            slow = "/".join(MUSICDL_SOURCE_CN.get(s, s) for s in self._fv_pending)
+            self._fv_status_var.set(
+                f"🔎 已收到 {len(self._fv_songs)} 首；{slow} 响应较慢，仍在等待 ...")
+
+    def _fv_search_worker(self, token, keyword, sources):
+        """每个音源一个线程并行搜索，谁先返回就先显示谁的结果。"""
+        dl_dir = TEMP_DL_DIR
+        os.makedirs(dl_dir, exist_ok=True)
+        for src in sources:
+            threading.Thread(target=self._fv_search_one_source,
+                             args=(token, keyword, src, dl_dir), daemon=True).start()
+
+    def _fv_search_one_source(self, token, keyword, src, dl_dir):
+        """单个音源的搜索线程。"""
+        try:
+            client = MusicDlClient(
+                music_sources=[src],
+                init_music_clients_cfg={
+                    src: {"work_dir": dl_dir, "max_retries": 1,
+                          "search_size_per_source": 5}
+                },
+            )
+            self._fv_clients[src] = client
+            results = client.search(keyword=keyword) or {}
+            songs = list(results.get(src) or [])
+            self.root.after(0, lambda: self._fv_append_results(token, src, songs))
+        except Exception as e:
+            err = str(e)
+            self.root.after(0, lambda: self._fv_append_results(token, src, [], err))
+
+    def _fv_append_results(self, token, src, songs, err=None):
+        """把某个音源的搜索结果追加到表格（其它音源较慢时也不会卡住界面）。"""
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists() or token != self._fv_search_token:
+            return
+        tree = self._fv_tree
+        songs_sorted = sorted(
+            songs or [],
+            key=lambda x: self._fv_size_mb(self._fv_attr(x, "file_size", "")),
+            reverse=True)
+        for s in songs_sorted:
+            name = str(self._fv_attr(s, "song_name", "") or "")
+            singers = self._fv_attr(s, "singers", "")
+            if isinstance(singers, (list, tuple)):
+                artist = "、".join(str(x) for x in singers)
+            else:
+                artist = str(singers or "")
+            album = str(self._fv_attr(s, "album", "") or "")
+            ext = str(self._fv_attr(s, "ext", "") or "").lstrip(".").upper() or "未知"
+            size = str(self._fv_attr(s, "file_size", "") or "")
+            dur = str(self._fv_attr(s, "duration", "") or "")
+            dur_sec = self._fv_dur_secs(dur)
+            size_mb = self._fv_size_mb(size)
+            if dur_sec > 60 and size_mb and (size_mb / dur_sec) < 0.01:
+                size = f"{size} ⚠试听"
+            raw_src = str(self._fv_attr(s, "source", "") or src)
+            src_cn = MUSICDL_SOURCE_CN.get(raw_src, raw_src)
+            iid = str(self._fv_row_seq)
+            self._fv_row_seq += 1
+            tree.insert("", tk.END, iid=iid,
+                        values=("☐", name, artist, album, ext, size, dur, src_cn))
+            self._fv_songs[iid] = s
+            self._fv_pool.append((src, s))
+
+        self._fv_pending.discard(src)
+        if songs:
+            self._fv_download_btn.config(state=tk.NORMAL)
+
+        if not self._fv_pending:
+            self._fv_progress.stop()
+            self._fv_search_btn.config(state=tk.NORMAL)
+            total = len(self._fv_songs)
+            if total:
+                self._fv_status_var.set(
+                    f"✅ 搜索完成，共 {total} 首歌曲，勾选后点「下载选中内容」")
+            else:
+                hint = f"（{err}）" if err else ""
+                self._fv_status_var.set(f"⚠️ 未搜索到结果{hint}，换个关键词或音源再试")
+        else:
+            self._fv_status_var.set(
+                f"🔎 已收到 {len(self._fv_songs)} 首，仍在等待其他音源 ...")
+
+    def _fv_on_click(self, event):
+        """点击「选择」列切换勾选状态。"""
+        tree = getattr(self, "_fv_tree", None)
+        if tree is None:
+            return
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        if tree.identify_column(event.x) != "#1":
+            return
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        cur = tree.set(iid, "sel")
+        tree.set(iid, "sel", "☐" if cur == "☑" else "☑")
+
+    def _fv_on_double_click(self, event):
+        """双击某一行直接下载该歌曲。"""
+        tree = getattr(self, "_fv_tree", None)
+        if tree is None:
+            return
+        iid = tree.identify_row(event.y)
+        if not iid or iid not in self._fv_songs:
+            return
+        self._fv_start_download([(iid, self._fv_songs[iid])])
+
+    def _fv_collect_songs(self):
+        """按「下载范围」收集要下载的歌曲。"""
+        tree = self._fv_tree
+        all_rows = list(tree.get_children())
+        checked = [iid for iid in all_rows if tree.set(iid, "sel") == "☑"]
+        scope = self._fv_scope_var.get()
+        if scope == "全选":
+            chosen = all_rows
+        elif scope == "未勾选":
+            chosen = [iid for iid in all_rows if iid not in checked]
+        else:
+            chosen = checked
+        return [(iid, self._fv_songs[iid]) for iid in chosen if iid in self._fv_songs]
+
+    def _fv_download(self):
+        """下载按钮入口。"""
+        picked = self._fv_collect_songs()
+        if not picked:
+            win = getattr(self, "_fv_window", None)
+            messagebox.showwarning("提示", "请先勾选要下载的歌曲（或调整下载范围）",
+                                   parent=win if win is not None else None)
+            return
+        self._fv_start_download(picked)
+
+    def _fv_start_download(self, picked):
+        """确认后启动下载线程。"""
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists():
+            return
+        if not self._fv_clients:
+            messagebox.showwarning("提示", "请先搜索歌曲再下载", parent=win)
+            return
+        preview_cnt = sum(
+            1 for _iid, s in picked
+            if (self._fv_dur_secs(self._fv_attr(s, "duration", "")) > 60
+                and self._fv_size_mb(self._fv_attr(s, "file_size", ""))
+                and self._fv_size_mb(self._fv_attr(s, "file_size", ""))
+                / self._fv_dur_secs(self._fv_attr(s, "duration", "")) < 0.01))
+        warn = (f"\n⚠ 其中 {preview_cnt} 首体积异常偏小，可能是试听片段，"
+                "建议优先选 MP3/FLAC 且体积较大的结果。\n" if preview_cnt else "")
+        if not messagebox.askyesno(
+            "确认下载",
+            f"确定下载选中的 {len(picked)} 首歌曲？\n\n"
+            f"保存位置：download / 「歌名 - 歌手」目录{warn}",
+            parent=win,
+        ):
+            return
+
+        self._fv_search_btn.config(state=tk.DISABLED)
+        self._fv_download_btn.config(state=tk.DISABLED)
+        self._fv_progress.start(12)
+        self._fv_status_var.set(f"⬇️ 正在下载 {len(picked)} 首歌曲，请稍候 ...")
+        threading.Thread(target=self._fv_download_worker,
+                         args=(picked,), daemon=True).start()
+
+    @staticmethod
+    def _fv_norm(text):
+        """归一化歌名/歌手，用于跨音源匹配同名歌曲。"""
+        return "".join(str(text or "").lower().split())
+
+    def _fv_candidates(self, info):
+        """为某首歌构建候选列表：用户所选结果优先，再补同名的其它音源结果。"""
+        priority = {
+            "KuwoMusicClient": 0, "MiguMusicClient": 1, "NeteaseMusicClient": 2,
+            "QQMusicClient": 3, "KugouMusicClient": 4, "QianqianMusicClient": 5,
+        }
+        name = self._fv_norm(self._fv_attr(info, "song_name", ""))
+        artist = self._fv_norm(self._fv_attr(info, "singers", ""))
+        cands = [(str(self._fv_attr(info, "source", "") or ""), info)]
+        for src, s in list(getattr(self, "_fv_pool", [])):
+            if self._fv_norm(self._fv_attr(s, "song_name", "")) != name:
+                continue
+            other_artist = self._fv_norm(self._fv_attr(s, "singers", ""))
+            if artist and other_artist and (artist not in other_artist
+                                            and other_artist not in artist):
+                continue
+            cands.append((src, s))
+        out, seen = [], set()
+        for src, s in cands:
+            key = (src, id(s))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((src, s))
+        out.sort(key=lambda x: priority.get(x[0], 9))
+        return out
+
+    def _fv_client_for(self, src, dl_dir):
+        """按音源懒加载客户端（兜底下载其它音源时用）。"""
+        client = self._fv_clients.get(src)
+        if client is None:
+            client = MusicDlClient(
+                music_sources=[src],
+                init_music_clients_cfg={
+                    src: {"work_dir": dl_dir, "max_retries": 1,
+                          "search_size_per_source": 5}
+                },
+            )
+            self._fv_clients[src] = client
+        return client
+
+    def _fv_try_candidates(self, cands, info, dl_dir, errors):
+        """依次尝试候选，返回 (完整版元组, 首个可用试听版元组)。"""
+        declared = self._fv_dur_secs(self._fv_attr(info, "duration", ""))
+        preview = None
+        for src, cand in cands:
+            try:
+                client = self._fv_client_for(src, dl_dir)
+                downloaded = client.download(song_infos=[cand]) or []
+            except Exception as e:
+                errors.append(f"{MUSICDL_SOURCE_CN.get(src, src)}：{e}")
+                continue
+            got = None
+            for d in downloaded:
+                save_path = (self._fv_attr(d, "save_path", "")
+                             or self._fv_attr(d, "_save_path", ""))
+                if save_path and os.path.exists(save_path):
+                    got = (d, save_path)
+                    break
+            if got is None:
+                continue
+            d, save_path = got
+            real = self._probe_duration(save_path)
+            if real >= 60 and (declared <= 0 or real >= declared * 0.6):
+                if preview is not None:
+                    try:
+                        os.remove(preview[1])
+                    except Exception:
+                        pass
+                return (d, save_path, src, real), preview
+            if preview is None:
+                preview = (d, save_path, src, real)
+            else:
+                try:
+                    os.remove(save_path)
+                except Exception:
+                    pass
+        return None, preview
+
+    def _fv_search_candidates(self, name, artist, dl_dir, skip_sources, errors):
+        """池中没有完整版候选时，按关键词在较快的音源补搜同名结果。"""
+        keyword = f"{name} {artist}".strip()
+        out = []
+        for src in ("KuwoMusicClient", "MiguMusicClient"):
+            if src in skip_sources:
+                continue
+            try:
+                client = self._fv_client_for(src, dl_dir)
+                res = client.search(keyword=keyword) or {}
+            except Exception as e:
+                errors.append(f"{MUSICDL_SOURCE_CN.get(src, src)} 补搜失败：{e}")
+                continue
+            for s in (res.get(src) or []):
+                if self._fv_norm(self._fv_attr(s, "song_name", "")) == self._fv_norm(name):
+                    out.append((src, s))
+            if out:
+                break
+        return out
+
+    def _fv_download_worker(self, picked):
+        """逐个下载并落到工程 download 目录，自动跳过试听片段，同时写入 SQLite 元数据。"""
+        import shutil
+        dl_dir = TEMP_DL_DIR
+        os.makedirs(dl_dir, exist_ok=True)
+        results = []
+        errors = []
+        for _iid, info in picked:
+            declared = self._fv_dur_secs(self._fv_attr(info, "duration", ""))
+            cands = self._fv_candidates(info)
+            accepted, preview = self._fv_try_candidates(cands, info, dl_dir, errors)
+            if accepted is None:
+                extra = self._fv_search_candidates(
+                    str(self._fv_attr(info, "song_name", "") or ""),
+                    str(self._fv_attr(info, "singers", "") or ""),
+                    dl_dir, {src for src, _ in cands}, errors)
+                more_accepted, more_preview = self._fv_try_candidates(
+                    extra, info, dl_dir, errors)
+                accepted = more_accepted or accepted
+                preview = preview or more_preview
+            if accepted is None:
+                accepted = preview
+            if accepted is None:
+                errors.append(f"《{self._fv_attr(info, 'song_name', '')}》未下载到可用文件")
+                continue
+
+            d, save_path, used_src, real_dur = accepted
+            name = str(self._fv_attr(d, "song_name", "")
+                       or self._fv_attr(info, "song_name", "") or "未知")
+            singers = self._fv_attr(d, "singers", "") or self._fv_attr(info, "singers", "")
+            if isinstance(singers, (list, tuple)):
+                artist = "、".join(str(x) for x in singers)
+            else:
+                artist = str(singers or "")
+
+            safe_name = _make_song_dir_name(name, artist)
+            target_dir = os.path.join(APP_DIR, "download", safe_name)
+            os.makedirs(target_dir, exist_ok=True)
+            ext = os.path.splitext(save_path)[1].lower() or ".mp3"
+            final_path = os.path.join(target_dir, f"{safe_name}{ext}")
+            try:
+                for old in os.listdir(target_dir):
+                    if (old.lower().endswith((".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac"))
+                            and old != os.path.basename(final_path)):
+                        os.remove(os.path.join(target_dir, old))
+                if os.path.exists(final_path):
+                    os.remove(final_path)
+                shutil.move(save_path, final_path)
+            except Exception as e:
+                errors.append(str(e))
+                continue
+
+            lrc_path = None
+            old_lrc = os.path.splitext(save_path)[0] + ".lrc"
+            if os.path.exists(old_lrc):
+                lrc_path = os.path.join(target_dir, f"{safe_name}.lrc")
+                try:
+                    if os.path.exists(lrc_path):
+                        os.remove(lrc_path)
+                    shutil.move(old_lrc, lrc_path)
+                except Exception as e:
+                    print(f"移动歌词失败: {e}")
+                    lrc_path = None
+
+            duration = real_dur or self._probe_duration(final_path)
+            is_preview = not (duration >= 60 and (declared <= 0 or duration >= declared * 0.6))
+            try:
+                _db_upsert_downloaded_song({"name": name, "artist": artist},
+                                           safe_name, ext,
+                                           duration=duration, source="musicdl")
+            except Exception as e:
+                print(f"写入元数据失败: {e}")
+
+            results.append({
+                "name": name, "artist": artist, "path": final_path,
+                "dir": target_dir, "lrc": lrc_path, "duration": duration,
+                "declared": declared,
+                "source": MUSICDL_SOURCE_CN.get(used_src, used_src),
+                "is_preview": is_preview,
+            })
+
+        self.root.after(0, lambda r=results, e=errors, n=len(picked):
+                        self._fv_download_done(r, e, n))
+
+    def _fv_download_done(self, results, errors, total):
+        win = getattr(self, "_fv_window", None)
+        if win is None or not win.winfo_exists():
+            return
+        self._fv_progress.stop()
+        self._fv_search_btn.config(state=tk.NORMAL)
+        self._fv_download_btn.config(state=tk.NORMAL)
+
+        if not results:
+            self._fv_status_var.set("❌ 下载失败，未获得可用文件")
+            messagebox.showwarning(
+                "下载失败",
+                "未能下载到可用文件，请换个音源或结果再试。\n" +
+                ("\n".join(errors[:3]) if errors else ""),
+                parent=win)
+            return
+
+        preview_cnt = sum(1 for r in results if r.get("is_preview"))
+        status = f"✅ 下载完成 {len(results)}/{total} 首，已保存到 download 目录"
+        if preview_cnt:
+            status += f"（其中 {preview_cnt} 首为试听片段）"
+        self._fv_status_var.set(status)
+        try:
+            self._refresh_local_view_if_active()
+        except Exception as e:
+            print(f"刷新本地列表失败: {e}")
+
+        names = "\n".join(
+            f"• {r['name']} - {r['artist']}（{r.get('source', '')}，{r.get('duration', 0):.0f}s）"
+            for r in results[:10])
+        more = "" if len(results) <= 10 else f"\n… 共 {len(results)} 首"
+        warn = ("\n⚠ 部分结果各音源均只提供试听片段，已按可用文件保存。"
+                if preview_cnt else "")
+        # 自动载入右侧试听面板，方便确认是否完整音频
+        self._fv_preview_set_results(results)
+        self._fv_status_var.set(
+            f"{status}｜已在右侧载入「{results[0]['name']}」，点「▶ 播放」试听确认")
+        print(f"下载完成：{len(results)} 首\n{names}{more}{warn}")
+
+    def _fv_play_result(self, item):
+        """下载完成后直接播放指定文件。"""
+        song = {
+            "name": item["name"],
+            "artist": item["artist"],
+            "source": "local",
+            "mp3_path": item["path"],
+            "dir_path": item["dir"],
+            "lrc_path": item.get("lrc"),
+            "duration": item.get("duration", 0),
+        }
+        self.stop_flag = True
+        self._stop_progress_update()
+        if pygame.mixer.get_init():
+            pygame.mixer.music.stop()
+        self._reset_progress()
+        self.is_playing = False
+        time_module.sleep(0.2)
+        self._reset_progress()
+        self.current_song = song
+        # 避免播放结束后自动跳到列表里的下一首
+        self.auto_play_index = len(self.songs)
+        self.stop_flag = False
+        threading.Thread(target=self._do_play_local, args=(song,), daemon=True).start()
+
+        win = getattr(self, "_fv_window", None)
+        if win is not None and win.winfo_exists():
+            self._fv_preview_stop(quiet=True)
+            try:
+                self._fv_progress.stop()
+            except Exception:
+                pass
+            win.destroy()
+        self._fv_window = None
+
     def _download_full_selected(self):
         """下载列表里选中歌曲的完整版（尤其针对 [试听] 歌曲）。"""
         if not MUSICDL_AVAILABLE:
@@ -2887,7 +4017,7 @@ class MusicPlayer:
         
         expected_duration = song.get("duration", 0)
         current_song_name = song_name
-        temp_file = os.path.join(APP_DIR, "temp_music.mp3")
+        temp_file = os.path.join(TEMP_DIR, "temp_music.mp3")
         
         music_url = None
         actual_duration = None
@@ -3402,7 +4532,7 @@ class MusicPlayer:
         os.makedirs(song_dir, exist_ok=True)
         
         # 使用当前播放的临时文件路径
-        temp_file = self.current_temp_file or os.path.join(APP_DIR, "temp_music.mp3")
+        temp_file = self.current_temp_file or os.path.join(TEMP_DIR, "temp_music.mp3")
 
         # 如果当前播放的是试听版，优先尝试用 musicdl 下载完整版
         if song.get("is_preview") and MUSICDL_AVAILABLE:
@@ -3627,7 +4757,7 @@ class MusicPlayer:
                 
                 display_text = f"[本地] {name} - {artist}{duration_text}"
                 
-                # 支持 MP3 和 WAV 文件
+                # 支持 MP3 / WAV / FLAC 等格式（无损文件直接播放，不转码）
                 audio_path = None
                 if meta.get("local_mp3"):
                     audio_path = os.path.join(dir_path, meta["local_mp3"])
@@ -3636,7 +4766,7 @@ class MusicPlayer:
                 else:
                     # 尝试查找目录中的音频文件
                     for f in os.listdir(dir_path):
-                        if f.endswith(('.mp3', '.wav')):
+                        if f.lower().endswith(AUDIO_EXTS):
                             audio_path = os.path.join(dir_path, f)
                             break
                 
@@ -4507,18 +5637,25 @@ class MusicPlayer:
                 pass
     
     def _cleanup_all_temp_files(self):
-        """清理所有旧的临时音乐文件"""
+        """清理临时文件：播放缓存、搜索/下载中间文件，仅保留 download 里正式下载的歌曲。"""
+        import shutil
+        # 播放缓存 temp_music*.mp3
         try:
-            dir_path = APP_DIR
-            for filename in os.listdir(dir_path):
-                if filename.startswith("temp_music_") and filename.endswith(".mp3"):
-                    file_path = os.path.join(dir_path, filename)
+            for filename in os.listdir(TEMP_DIR):
+                if filename.startswith("temp_music") and filename.endswith(".mp3"):
                     try:
-                        os.remove(file_path)
-                    except:
+                        os.remove(os.path.join(TEMP_DIR, filename))
+                    except Exception:
                         pass
-        except:
+        except Exception:
             pass
+        # 下载中间目录（musicdl 搜索/下载过程产生的文件）
+        for dl_dir in (TEMP_DL_DIR,) + LEGACY_TEMP_DL_DIRS:
+            if os.path.isdir(dl_dir):
+                try:
+                    shutil.rmtree(dl_dir, ignore_errors=True)
+                except Exception as e:
+                    print(f"清理临时下载目录失败 {dl_dir}: {e}")
                 
     def _stop(self):
         """停止播放"""
